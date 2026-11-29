@@ -133,9 +133,23 @@
         <input type="text" id="apiBase" placeholder="https://api.deepseek.com"
                style="width:100%;margin-bottom:12px;font-family:ui-monospace,monospace;font-size:12px">
 
-        <div class="hint" style="margin-bottom:6px">模型名</div>
+        <div class="hint" style="margin-bottom:6px">
+          模型
+          <span id="modelCount" style="color:var(--dim)"></span>
+        </div>
+
+        <!-- 预设服务商：固定模型名，只读 -->
         <input type="text" id="apiModel" placeholder="deepseek-chat"
                style="width:100%;margin-bottom:12px;font-family:ui-monospace,monospace;font-size:12px">
+
+        <!-- 自定义服务商：填好 key + 端点后自动拉取模型列表 -->
+        <div id="customModelBox" style="display:none;margin-bottom:12px">
+          <div class="row" style="gap:8px">
+            <button id="fetchModelsBtn" style="padding:8px 13px;font-size:12px">获取模型列表</button>
+            <span class="hint" id="fetchModelsMsg" style="flex:1;min-width:120px"></span>
+          </div>
+          <select id="apiModelSel" style="width:100%;display:none;margin-top:8px"></select>
+        </div>
 
         <div class="hint" style="margin-bottom:10px;line-height:1.7">
           🔒 key 只保存在这台设备的浏览器里（localStorage），

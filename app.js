@@ -544,6 +544,133 @@ let apiReady = false;
 $('provSel').innerHTML = Object.entries(PROVIDERS)
   .map(([k, p]) => `<option value="${k}">${esc(p.label)}</option>`).join('');
 
+/* --- 自定义端点：自动列出 /models 里能调用的模型 --- */
+const listState = { base: '', sig: '', models: [], loading: false };
+
+// 端点规范化：末尾去斜杠；用户若已写到 /v1 或 /chat/completions 也都能接
+function normBase(raw){
+  let b = (raw || '').trim().replace(/\/+$/, '');
+  b = b.replace(/\/chat\/completions$/i, '').replace(/\/completions$/i, '');
+  return b;
+}
+
+function modelListUrl(base){
+  return /\/v\d+[a-z]*$/i.test(base) ? base + '/models' : base + '/v1/models';
+}
+
+function errText(e){
+  const raw = String(e?.message || e);
+  // 明确区分「被浏览器拦住」与「服务端拒绝」，避免用户误以为 key 错了
+  if (e?.name === 'TypeError' || /Failed to fetch|NetworkError|Load failed/i.test(raw)){
+    return '连不上这个地址：可能是网址写错、服务商不允许浏览器直接访问（CORS），或需要代理。';
+  }
+  if (/HTTP 401/.test(raw)) return '认证失败（401）：key 不对或已失效。';
+  if (/HTTP 403/.test(raw)) return '无权限（403）：这个 key 可能没有列出模型的权限。';
+  if (/HTTP 404/.test(raw)) return '找不到模型列表接口（404）：这个服务可能不支持 /models，请手填模型名。';
+  return raw;
+}
+
+function pickModelNames(json){
+  const arr = Array.isArray(json?.data) ? json.data
+            : Array.isArray(json?.models) ? json.models
+            : Array.isArray(json) ? json : [];
+  const out = [];
+  for (const it of arr){
+    const id = typeof it === 'string' ? it : (it?.id || it?.name || it?.model);
+    if (id && !out.includes(id)) out.push(String(id));
+  }
+  // 聊天场景优先把 embedding / 语音 / 图像类模型排到后面
+  const rank = (id) => /embed|rerank|whisper|tts|audio|dall|image|moderation|vision-only/i.test(id) ? 1 : 0;
+  return out.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+}
+
+async function fetchModels(force){
+  const base = normBase($('apiBase').value);
+  const key = $('apiKey').value.trim();
+  const msg = $('fetchModelsMsg');
+  const sel = $('apiModelSel');
+
+  if (!base){ msg.innerHTML = '<span class="err">先填 Base URL。</span>'; return; }
+  if (!key){ msg.innerHTML = '<span class="err">先填 API Key。</span>'; return; }
+
+  const sig = base + '|' + key;
+  if (!force && listState.sig === sig && listState.models.length){
+    renderModelOptions();
+    if (listState.models.includes(apiCfg.model)){
+      sel.value = apiCfg.model;
+      $('apiModel').value = apiCfg.model;
+    }
+    msg.innerHTML = '<span class="ok">✓ 已载入 ' + listState.models.length + ' 个模型</span>';
+    return;
+  }
+
+  listState.loading = true;
+  $('fetchModelsBtn').disabled = true;
+  msg.innerHTML = '<span class="hint">正在读取模型列表…</span>';
+
+  try{
+    const res = await fetch(modelListUrl(base), {
+      headers: { 'Authorization': 'Bearer ' + key, 'Accept': 'application/json' },
+    });
+    if (!res.ok){
+      let detail = '';
+      try{ detail = (await res.text()).slice(0, 160); }catch(e){}
+      throw new Error('HTTP ' + res.status + (detail ? ' · ' + detail : ''));
+    }
+    const names = pickModelNames(await res.json());
+    if (!names.length) throw new Error('接口返回了空列表，可能没有可用模型。');
+
+    listState.base = base;
+    listState.sig = sig;
+    listState.models = names;
+    renderModelOptions();
+
+    // 已有选中的模型还在列表里就保持，否则默认选第一个
+    const keep = names.includes(apiCfg.model) ? apiCfg.model : names[0];
+    sel.value = keep;
+    $('apiModel').value = keep;
+    msg.innerHTML = '<span class="ok">✓ 找到 ' + names.length + ' 个模型，选一个就行</span>' + (force ? '' : '<br><span class="hint">已自动填入第一个，你可以改选。</span>');
+  }catch(e){
+    msg.innerHTML = '<span class="err">✗ ' + esc(errText(e)) + '</span><br><span class="hint">也可以直接手填模型名。</span>';
+  }finally{
+    listState.loading = false;
+    $('fetchModelsBtn').disabled = false;
+  }
+}
+
+function renderModelOptions(){
+  const sel = $('apiModelSel');
+  sel.innerHTML = listState.models
+    .map(m => '<option value="' + esc(m) + '">' + esc(m) + '</option>').join('');
+  sel.style.display = listState.models.length ? '' : 'none';
+  $('modelCount').textContent = listState.models.length ? '· ' + listState.models.length + ' 个可选' : '';
+}
+
+$('apiModelSel').addEventListener('change', (e) => {
+  $('apiModel').value = e.target.value;
+});
+
+// key 或端点改了，列表就作废，避免显示上一个端点的模型
+['apiBase', 'apiKey'].forEach(id => $(id).addEventListener('input', () => {
+  if (listState.sig && listState.sig !== normBase($('apiBase').value) + '|' + $('apiKey').value.trim()){
+    listState.models = []; listState.sig = '';
+    $('apiModelSel').style.display = 'none';
+    $('apiModelSel').innerHTML = '';
+    $('modelCount').textContent = '';
+    $('fetchModelsMsg').textContent = '';
+  }
+}));
+
+$('fetchModelsBtn').addEventListener('click', () => fetchModels(true));
+
+/* --- 表单同步 --- */
+function syncProviderFields(isCustom){
+  $('apiModel').disabled = !isCustom;
+  $('apiModel').style.display = isCustom ? 'none' : '';
+  $('customModelBox').style.display = isCustom ? '' : 'none';
+  $('apiBase').disabled = !isCustom;
+}
+
 function fillApiForm(){
   $('provSel').value = apiCfg.provider;
   $('apiBase').value = apiCfg.base;
@@ -552,30 +679,49 @@ function fillApiForm(){
   const p = PROVIDERS[apiCfg.provider] || PROVIDERS.custom;
   $('provNote').innerHTML = esc(p.note)
     + (p.keyUrl ? '<br>申请 key：<a href="' + p.keyUrl + '" target="_blank" rel="noopener" style="color:#7aa2f7">' + esc(p.keyUrl) + '</a>' : '');
-  $('apiBase').disabled = apiCfg.provider !== 'custom';
-  $('apiModel').disabled = apiCfg.provider !== 'custom';
+  syncProviderFields(apiCfg.provider === 'custom');
+
+  // 自定义端点且已存过 key：进抽屉就自动读一次模型列表，不用再点
+  if (apiCfg.provider === 'custom' && apiCfg.base && apiCfg.key){
+    fetchModels(false);
+  } else {
+    $('fetchModelsMsg').textContent = '';
+    if (apiCfg.provider === 'custom') $('modelCount').textContent = '';
+  }
 }
 
 $('provSel').addEventListener('change', (e) => {
   const p = PROVIDERS[e.target.value];
   $('apiBase').value = p.base;
   $('apiModel').value = p.model;
-  $('apiBase').disabled = e.target.value !== 'custom';
-  $('apiModel').disabled = e.target.value !== 'custom';
+  syncProviderFields(e.target.value === 'custom');
+  listState.models = []; listState.sig = '';
+  $('apiModelSel').style.display = 'none';
+  $('apiModelSel').innerHTML = '';
+  $('fetchModelsMsg').textContent = '';
+  $('modelCount').textContent = '';
   $('provNote').innerHTML = esc(p.note)
     + (p.keyUrl ? '<br>申请 key：<a href="' + p.keyUrl + '" target="_blank" rel="noopener" style="color:#7aa2f7">' + esc(p.keyUrl) + '</a>' : '');
+  // 切到自定义时，如果 key 已填就顺手拉一次列表
+  if (e.target.value === 'custom') fetchModels(false);
 });
 
 $('connectBtn').addEventListener('click', () => {
   apiCfg = {
     provider: $('provSel').value,
-    base: $('apiBase').value.trim().replace(/\/+$/, ''),
+    base: normBase($('apiBase').value),
     model: $('apiModel').value.trim(),
     key: $('apiKey').value.trim(),
   };
   const showErr = (m) => { $('provNote').innerHTML += '<br><span class="err">' + m + '</span>'; };
   if (!apiCfg.key){ showErr('还没填 API key。'); return; }
-  if (!apiCfg.base || !apiCfg.model){ showErr('Base URL 和模型名都要填。'); return; }
+  if (!apiCfg.base){ showErr('Base URL 要填。'); return; }
+  if (!apiCfg.model){
+    showErr(apiCfg.provider === 'custom'
+      ? '还没选模型 —— 点「获取模型列表」选一个，或者手填模型名。'
+      : '模型名为空。');
+    return;
+  }
 
   LS.set('lk-api', apiCfg);
   apiReady = true;
