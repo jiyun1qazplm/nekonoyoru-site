@@ -1118,7 +1118,7 @@ async function askApi(msgs, bubble, onFirst){
       model: apiCfg.model,
       messages: msgs,
       temperature: parseFloat($('temp').value || '0.8'),
-      max_tokens: parseInt($('maxTok').value || '512', 10),
+      max_tokens: parseInt($('maxTok').value || '1000', 10),
       stream: wantStream,
     }),
   });
@@ -1190,14 +1190,76 @@ async function askApi(msgs, bubble, onFirst){
   return full;
 }
 
+/* ------------------------------------------------------------
+   生成参数：温度 / 最大 token / 上下文条数
+   默认值 0.8 / 1000 / 60，改过就存本机，刷新后保持
+   ------------------------------------------------------------ */
+const GEN_KEY = 'lk-gen';
+const GEN_DEFAULTS = { temp: 0.8, maxTok: 1000, histN: 60 };
+
+function loadGenParams(){
+  const saved = LS.get(GEN_KEY, {}) || {};
+  const num = (v, def, min, max) => {
+    const n = parseFloat(v);
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : def;
+  };
+  $('temp').value  = num(saved.temp,  GEN_DEFAULTS.temp,  0, 2);
+  $('maxTok').value = num(saved.maxTok, GEN_DEFAULTS.maxTok, 32, 8192);
+  $('histN').value  = num(saved.histN,  GEN_DEFAULTS.histN,  0, 200);
+}
+
+function saveGenParams(){
+  LS.set(GEN_KEY, {
+    temp: parseFloat($('temp').value) || GEN_DEFAULTS.temp,
+    maxTok: parseInt($('maxTok').value, 10) || GEN_DEFAULTS.maxTok,
+    histN: parseInt($('histN').value, 10) || GEN_DEFAULTS.histN,
+  });
+}
+
+function initGenParams(){
+  loadGenParams();
+  ['temp', 'maxTok', 'histN'].forEach(id => {
+    $(id).addEventListener('change', saveGenParams);
+    $(id).addEventListener('input', () => {
+      clearTimeout($(id)._t);
+      $(id)._t = setTimeout(saveGenParams, 600);
+    });
+  });
+}
+
+/* ------------------------------------------------------------
+   内置能力：当前时间
+   每次请求时现算，注入成一条 system 上下文。
+   不依赖各家 tools/function-calling 支持度，任何 OpenAI 兼容端点都能用。
+   ------------------------------------------------------------ */
+const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+function timeContext(){
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  const ymd = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  const hm = p(d.getHours()) + ':' + p(d.getMinutes());
+  const tz = (Intl.DateTimeFormat().resolvedOptions().timeZone) || '本地时区';
+  const dayOfYear = Math.floor((d - new Date(d.getFullYear(), 0, 0)) / 86400000);
+  return [
+    '【当前时间，由系统提供，请直接采信，不要说自己不知道现在几点】',
+    '现在是 ' + ymd + ' ' + WEEKDAYS[d.getDay()] + ' ' + hm + '（' + tz + '）。',
+    '今年的第 ' + dayOfYear + ' 天。',
+    '如果对方问时间、日期、星期、是否深夜，就用上面这个回答；',
+    '需要计算「还有多久到某个时间点」时也以它为基准。',
+  ].join('');
+}
+
 async function ask(text){
   if (!engine && !apiReady) return;
   addMsg('user', text);
 
-  const n = Math.max(0, parseInt($('histN').value || '0', 10));
+  const n = Math.max(0, parseInt($('histN').value || '60', 10));
   const sys = sysEl.value.trim();
   const msgs = [];
-  if (sys) msgs.push({ role: 'system', content: sys });
+  // 合并成一条 system：部分服务商对多条 system 支持不好
+  const sysMerged = (sys ? sys + '\n\n' : '') + timeContext();
+  msgs.push({ role: 'system', content: sysMerged });
   history.slice(-n * 2).forEach(m => msgs.push(m));
   msgs.push({ role: 'user', content: text });
 
@@ -1222,7 +1284,7 @@ async function ask(text){
       const ret = await engine.chat.completions.create({
         messages: msgs,
         temperature: parseFloat($('temp').value || '0.8'),
-        max_tokens: parseInt($('maxTok').value || '512', 10),
+        max_tokens: parseInt($('maxTok').value || '1000', 10),
         stream: useStream,
       });
       if (useStream){
@@ -1297,6 +1359,7 @@ if ('serviceWorker' in navigator){
    9. 启动
    ============================================================ */
 (async () => {
+  initGenParams();
   const ok = await probeEnv().catch(() => false);
   fillApiForm();
   renderModelList();
