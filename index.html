@@ -108,8 +108,14 @@
       <div id="chat">
         <div class="msg sys">还没连接。去「模型」标签选一个 —— 推荐 API 连接。</div>
       </div>
+      <div id="editBanner" style="display:none"></div>
+      <div id="imgPreview" style="display:none"></div>
       <div class="composer">
-        <textarea id="chatInput" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）" disabled></textarea>
+        <button id="imgBtn" title="发送图片" aria-label="发送图片" disabled>
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.6"/><path d="M21 15l-5-5L5 21"/></svg>
+        </button>
+        <input type="file" id="imgInput" accept="image/*" multiple hidden>
+        <textarea id="chatInput" placeholder="说点什么…（Enter 发送，Shift+Enter 换行；可粘贴图片）" disabled></textarea>
         <button class="primary" id="sendBtn" disabled>发送</button>
       </div>
       <div class="row" style="justify-content:space-between">

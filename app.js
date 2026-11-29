@@ -392,13 +392,18 @@ function renderNotes(){
     b.addEventListener('click', () => {
       const n = loadNotes()[+b.dataset.ask];
       if (!n) return;
-      if (!engine){
-        addMsg('sys', '模型还没加载 —— 点右上角胶囊去加载一个。');
+      if (!engine && !apiReady){
+        addMsg('sys', '模型还没连接 —— 点右上角胶囊去配置一个。');
         openSheet('modelSheet');
         return;
       }
-      addMsg('sys', '把这条笔记发给模型了');
-      ask(`我写下了这么一段，你读一下，不用点评，顺着往下说或问一句就行：\n\n"${n.text}"`);
+      convo.push({
+        role: 'user',
+        content: `我写下了这么一段，你读一下，不用点评，顺着往下说或问一句就行：\n\n"${n.text}"`,
+        images: [],
+      });
+      renderConvo();
+      runGenerate();
     });
   });
 
@@ -960,6 +965,8 @@ function setPill(state, text){
 function setReady(on){
   chatInput.disabled = !on;
   sendBtn.disabled = !on;
+  const ib = $('imgBtn');
+  if (ib) ib.disabled = !on;
   $('ejectBtn').style.display = on ? '' : 'none';
   loadBtn.disabled = on;
 }
@@ -1044,7 +1051,11 @@ $('clearCache').addEventListener('click', async () => {
 /* ============================================================
    8. 对话
    ============================================================ */
-let history = [];
+/* 对话数据结构：单一真相源
+   convo = [{ role:'user'|'assistant', content, images:[dataUrl], meta, failed }] */
+let convo = [];
+let pendingImages = [];      // 待发送的图片 dataURL
+let editingIndex = -1;       // 正在编辑的用户消息在 convo 中的下标
 
 function addMsg(role, text){
   const d = document.createElement('div');
@@ -1059,6 +1070,144 @@ function syncInputHeight(){
   chatInput.style.height = 'auto';
   chatInput.style.height = Math.min(120, chatInput.scrollHeight) + 'px';
 }
+
+function scrollChat(){ chatEl.scrollTop = chatEl.scrollHeight; }
+
+/* --- 渲染单条消息（含操作按钮） --- */
+function buildMsgEl(m, idx){
+  const d = document.createElement('div');
+  d.className = 'msg ' + (m.role === 'user' ? 'user' : 'bot');
+  d.dataset.idx = idx;
+
+  if (m.images && m.images.length){
+    const wrap = document.createElement('div');
+    wrap.className = 'msg-imgs';
+    m.images.forEach(src => {
+      const im = document.createElement('img');
+      im.src = src;
+      im.alt = '图片';
+      im.loading = 'lazy';
+      im.addEventListener('click', () => window.open(src, '_blank'));
+      wrap.appendChild(im);
+    });
+    d.appendChild(wrap);
+  }
+  if (m.content){
+    const txt = document.createElement('div');
+    txt.className = 'msg-text';
+    txt.textContent = m.content;
+    d.appendChild(txt);
+  }
+  if (m.failed) d.classList.add('failed');
+
+  const acts = document.createElement('div');
+  acts.className = 'msg-acts';
+  const b = document.createElement('button');
+  b.type = 'button';
+  if (m.role === 'assistant'){
+    b.textContent = '重新生成';
+    b.addEventListener('click', () => regenerate());
+  } else {
+    b.textContent = '修改';
+    b.addEventListener('click', () => startEdit(idx));
+  }
+  acts.appendChild(b);
+  d.appendChild(acts);
+
+  if (m.meta){
+    const meta = document.createElement('span');
+    meta.className = 'meta';
+    meta.textContent = m.meta;
+    d.appendChild(meta);
+  }
+  return d;
+}
+
+function renderConvo(){
+  chatEl.innerHTML = '';
+  if (!convo.length){
+    const d = document.createElement('div');
+    d.className = 'msg sys';
+    d.textContent = '还没连接。去「模型」标签选一个 —— 推荐 API 连接。';
+    chatEl.appendChild(d);
+    return;
+  }
+  convo.forEach((m, i) => chatEl.appendChild(buildMsgEl(m, i)));
+  scrollChat();
+}
+
+/* --- 图片选择 / 粘贴 --- */
+const MAX_IMG = 4;
+const MAX_IMG_BYTES = 4 * 1024 * 1024;
+
+function fileToDataUrl(file){
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => reject(new Error('读取图片失败'));
+    r.readAsDataURL(file);
+  });
+}
+
+function renderPendingImages(){
+  const box = $('imgPreview');
+  if (!pendingImages.length){ box.style.display = 'none'; box.innerHTML = ''; return; }
+  box.style.display = '';
+  box.innerHTML = '';
+  pendingImages.forEach((src, i) => {
+    const item = document.createElement('div');
+    item.className = 'thumb';
+    const im = document.createElement('img');
+    im.src = src;
+    const x = document.createElement('button');
+    x.type = 'button';
+    x.className = 'thumb-x';
+    x.textContent = '×';
+    x.title = '移除这张图';
+    x.addEventListener('click', () => { pendingImages.splice(i, 1); renderPendingImages(); });
+    item.appendChild(im);
+    item.appendChild(x);
+    box.appendChild(item);
+  });
+}
+
+async function addImages(files){
+  for (const f of files){
+    if (pendingImages.length >= MAX_IMG){ addMsg('sys', '最多一次发 ' + MAX_IMG + ' 张图。'); break; }
+    if (!/^image\//.test(f.type)) continue;
+    if (f.size > MAX_IMG_BYTES){ addMsg('sys', '「' + f.name + '」超过 4 MB，先压缩一下。'); continue; }
+    try{ pendingImages.push(await fileToDataUrl(f)); }catch(e){ addMsg('sys', e.message); }
+  }
+  renderPendingImages();
+}
+
+/* --- 编辑用户消息 --- */
+function startEdit(idx){
+  if (idx < 0 || idx >= convo.length) return;
+  const m = convo[idx];
+  if (m.role !== 'user') return;
+  editingIndex = idx;
+  chatInput.value = m.content || '';
+  pendingImages = [...(m.images || [])];
+  renderPendingImages();
+  syncInputHeight();
+  $('editBanner').style.display = '';
+  $('editBanner').innerHTML = '正在修改这条消息，<b>发送后会清掉它下面的所有对话</b>并重新生成。'
+    + '<button type="button" id="cancelEdit" style="margin-left:8px;padding:4px 9px;font-size:11px">取消</button>';
+  $('cancelEdit').addEventListener('click', cancelEdit);
+  chatInput.focus();
+}
+
+function cancelEdit(){
+  editingIndex = -1;
+  chatInput.value = '';
+  pendingImages = [];
+  renderPendingImages();
+  $('editBanner').style.display = 'none';
+  $('editBanner').innerHTML = '';
+  syncInputHeight();
+}
+
 chatInput.addEventListener('input', syncInputHeight);
 
 chatInput.addEventListener('keydown', (e) => {
@@ -1069,13 +1218,39 @@ chatInput.addEventListener('keydown', (e) => {
 });
 sendBtn.addEventListener('click', sendCurrent);
 
+$('imgBtn').addEventListener('click', () => $('imgInput').click());
+$('imgInput').addEventListener('change', async (e) => {
+  await addImages([...e.target.files]);
+  e.target.value = '';
+});
+
+chatInput.addEventListener('paste', async (e) => {
+  const items = [...(e.clipboardData?.items || [])].filter(it => it.type.startsWith('image/'));
+  if (!items.length) return;
+  e.preventDefault();
+  await addImages(items.map(it => it.getAsFile()).filter(Boolean));
+});
+
 function sendCurrent(){
-  const text = chatInput.value.trim();
-  if (!text) return;
   if (!engine && !apiReady) return;
+  const text = chatInput.value.trim();
+  if (!text && !pendingImages.length) return;
+
+  if (editingIndex >= 0){
+    // 截断到被编辑消息之前，再用新内容替换它
+    convo = convo.slice(0, editingIndex);
+    editingIndex = -1;
+    $('editBanner').style.display = 'none';
+    $('editBanner').innerHTML = '';
+  }
+  convo.push({ role: 'user', content: text, images: pendingImages });
+
+  pendingImages = [];
+  renderPendingImages();
   chatInput.value = '';
   syncInputHeight();
-  ask(text);
+  renderConvo();
+  runGenerate();
 }
 
 /* ------------------------------------------------------------
@@ -1106,7 +1281,7 @@ function streamEnabled(){
   return el ? el.checked : true;
 }
 
-async function askApi(msgs, bubble, onFirst){
+async function askApi(msgs, onUpdate, onFirst){
   const wantStream = streamEnabled();
   const res = await fetch(apiCfg.base + '/chat/completions', {
     method: 'POST',
@@ -1139,7 +1314,7 @@ async function askApi(msgs, bubble, onFirst){
       ?? '';
     if (!text) throw new Error('没有取到回复内容，试试打开流式输出。');
     onFirst && onFirst();
-    bubble.textContent = text;
+    onUpdate && onUpdate(text);
     chatEl.scrollTop = chatEl.scrollHeight;
     return text;
   }
@@ -1151,7 +1326,7 @@ async function askApi(msgs, bubble, onFirst){
     const text = j?.choices?.[0]?.message?.content || j?.choices?.[0]?.text || '';
     if (!text) throw new Error('这个服务没有返回流式数据，试试关掉流式输出。');
     onFirst && onFirst();
-    bubble.textContent = text;
+    onUpdate && onUpdate(text);
     return text;
   }
 
@@ -1181,7 +1356,7 @@ async function askApi(msgs, bubble, onFirst){
         if (delta){
           if (!full) onFirst && onFirst();
           full += delta;
-          bubble.textContent = full;
+          onUpdate && onUpdate(full);
           chatEl.scrollTop = chatEl.scrollHeight;
         }
       }catch(e){ /* 跳过不完整的分片 */ }
@@ -1250,33 +1425,74 @@ function timeContext(){
   ].join('');
 }
 
-async function ask(text){
-  if (!engine && !apiReady) return;
-  addMsg('user', text);
-
+/* --- 组合请求消息（时间上下文 + 历史 + 多模态图片） --- */
+function buildApiMessages(){
   const n = Math.max(0, parseInt($('histN').value || '60', 10));
   const sys = sysEl.value.trim();
   const msgs = [];
-  // 合并成一条 system：部分服务商对多条 system 支持不好
   const sysMerged = (sys ? sys + '\n\n' : '') + timeContext();
   msgs.push({ role: 'system', content: sysMerged });
-  history.slice(-n * 2).forEach(m => msgs.push(m));
-  msgs.push({ role: 'user', content: text });
 
-  const bubble = addMsg('bot', '');
-  // 首字到达前先给个反馈，避免看起来像卡住
+  convo.slice(-n * 2).forEach(m => {
+    // 图片按 OpenAI 多模态格式打包；不支持的模型会忽略或报错，届时不发图即可
+    if (m.role === 'user' && m.images && m.images.length){
+      const parts = [];
+      if (m.content) parts.push({ type: 'text', text: m.content });
+      m.images.forEach(src => parts.push({ type: 'image_url', image_url: { url: src } }));
+      msgs.push({ role: 'user', content: parts });
+    } else {
+      msgs.push({ role: m.role, content: m.content || '' });
+    }
+  });
+  return msgs;
+}
+
+/* --- 重新生成最后一条回复 --- */
+async function regenerate(){
+  if (!engine && !apiReady){ addMsg('sys', '还没连接模型。'); return; }
+  let lastUser = -1;
+  for (let i = convo.length - 1; i >= 0; i--){
+    if (convo[i].role === 'user'){ lastUser = i; break; }
+  }
+  if (lastUser < 0){ addMsg('sys', '还没有可以重新生成的消息。'); return; }
+  convo = convo.slice(0, lastUser + 1);
+  renderConvo();
+  await runGenerate();
+}
+
+/* --- 调用模型，把结果追加到 convo --- */
+async function runGenerate(){
+  if (!engine && !apiReady) return;
+  const msgs = buildApiMessages();
+
+  // 占位气泡
+  const bubble = document.createElement('div');
+  bubble.className = 'msg bot';
   const thinking = document.createElement('span');
   thinking.className = 'thinking';
   thinking.textContent = '· · ·';
   bubble.appendChild(thinking);
+  chatEl.appendChild(bubble);
+  scrollChat();
+
   sendBtn.disabled = true;
   chatInput.disabled = true;
+  $('imgBtn').disabled = true;
   $('genMsg').textContent = streamEnabled() ? '生成中…' : '生成中（非流式，等整段完成）…';
 
   let full = '';
   const t0 = performance.now();
   let firstTokenAt = 0;
   const onFirst = () => { if (!firstTokenAt) firstTokenAt = performance.now(); };
+
+  const textBox = document.createElement('div');
+  textBox.className = 'msg-text';
+  let mounted = false;
+  const onUpdate = (t) => {
+    if (!mounted){ bubble.innerHTML = ''; bubble.appendChild(textBox); mounted = true; }
+    textBox.textContent = t;
+    scrollChat();
+  };
 
   try{
     if (engine){
@@ -1291,43 +1507,43 @@ async function ask(text){
         for await (const chunk of ret){
           const delta = chunk.choices?.[0]?.delta?.content || '';
           if (delta){
-            onFirst();
+            if (!full) onFirst();
             full += delta;
-            bubble.textContent = full;
-            chatEl.scrollTop = chatEl.scrollHeight;
+            onUpdate(full);
           }
         }
       } else {
         full = ret.choices?.[0]?.message?.content || '';
         onFirst();
-        bubble.textContent = full || '［没有取到内容］';
       }
     } else {
-      full = await askApi(msgs, bubble, onFirst);
+      full = await askApi(msgs, onUpdate, onFirst);
     }
 
     const dt = (performance.now() - t0) / 1000;
     const ttft = firstTokenAt ? ((firstTokenAt - t0) / 1000).toFixed(1) : '—';
-    const meta = document.createElement('span');
-    meta.className = 'meta';
-    meta.textContent = `${full.length} 字 · ${dt.toFixed(1)}s · 首字 ${ttft}s`;
-    bubble.appendChild(meta);
+    const meta = full ? (full.length + ' 字 · ' + dt.toFixed(1) + 's · 首字 ' + ttft + 's') : '';
 
+    convo.push({ role: 'assistant', content: full || '［没有取到内容］', meta, failed: !full });
     $('genMsg').textContent = '';
   }catch(e){
-    bubble.textContent = '［出错了：' + (e?.message || e) + '］';
+    convo.push({ role: 'assistant', content: '［出错了：' + (e?.message || e) + '］', failed: true });
     $('genMsg').textContent = '';
   }finally{
     sendBtn.disabled = false;
     chatInput.disabled = false;
+    $('imgBtn').disabled = false;
+    renderConvo();
   }
-
-  history.push({ role: 'user', content: text });
-  if (full) history.push({ role: 'assistant', content: full });
 }
 
 $('resetChat').addEventListener('click', () => {
-  history = [];
+  convo = [];
+  pendingImages = [];
+  editingIndex = -1;
+  renderPendingImages();
+  $('editBanner').style.display = 'none';
+  $('editBanner').innerHTML = '';
   chatEl.innerHTML = '<div class="msg sys">对话已清空，提示词还在。</div>';
 });
 
