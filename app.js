@@ -501,7 +501,8 @@ function persistPrompt(){
 
 function syncSysShort(){
   const name = PRESETS[currentPreset]?.label || (sysEl.value.trim() ? '自定义' : '空');
-  $('sysShort').textContent = '提示词：' + name;
+  const el = $('sysShort');
+  if (el) el.textContent = '提示词：' + name;
 }
 
 // 初始化
@@ -1073,6 +1074,10 @@ function syncInputHeight(){
 
 function scrollChat(){ chatEl.scrollTop = chatEl.scrollHeight; }
 
+/* 消息操作图标：只用图形，不放文字 */
+const ICON_REGEN = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-.7 4"/><path d="M20 4v7h-7"/></svg>';
+const ICON_EDIT = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4.5L20 8.5a2.1 2.1 0 0 0-3-3L5.5 17 4 20z"/><path d="M14.5 6.5l3 3"/></svg>';
+
 /* --- 渲染单条消息（含操作按钮） --- */
 function buildMsgEl(m, idx){
   const d = document.createElement('div');
@@ -1100,25 +1105,39 @@ function buildMsgEl(m, idx){
   }
   if (m.failed) d.classList.add('failed');
 
+  // 操作按钮：AI 消息接在 meta 后面一行，用户消息挂在气泡右下角
   const acts = document.createElement('div');
   acts.className = 'msg-acts';
-  const b = document.createElement('button');
-  b.type = 'button';
-  if (m.role === 'assistant'){
-    b.textContent = '重新生成';
-    b.addEventListener('click', () => regenerate());
-  } else {
-    b.textContent = '修改';
-    b.addEventListener('click', () => startEdit(idx));
-  }
-  acts.appendChild(b);
-  d.appendChild(acts);
 
-  if (m.meta){
-    const meta = document.createElement('span');
-    meta.className = 'meta';
-    meta.textContent = m.meta;
-    d.appendChild(meta);
+  if (m.role === 'assistant'){
+    const foot = document.createElement('div');
+    foot.className = 'msg-foot';
+    if (m.meta){
+      const meta = document.createElement('span');
+      meta.className = 'meta';
+      meta.textContent = m.meta;
+      foot.appendChild(meta);
+    }
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'icon-btn act-btn';
+    b.title = '重新生成';
+    b.setAttribute('aria-label', '重新生成');
+    b.innerHTML = ICON_REGEN;
+    b.addEventListener('click', () => regenerate());
+    acts.appendChild(b);
+    foot.appendChild(acts);
+    d.appendChild(foot);
+  } else {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'icon-btn act-btn';
+    b.title = '修改';
+    b.setAttribute('aria-label', '修改这条消息');
+    b.innerHTML = ICON_EDIT;
+    b.addEventListener('click', () => startEdit(idx));
+    acts.appendChild(b);
+    d.appendChild(acts);
   }
   return d;
 }
