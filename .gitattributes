@@ -1,0 +1,4 @@
+# 模型权重 —— 二进制
+*.bin binary
+*.wasm binary
+models/**/params_shard_*.bin -diff

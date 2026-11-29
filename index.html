@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>夜の小箱 · Local Kōbō</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+<div class="app">
+
+  <!-- 顶栏 -->
+  <div class="top">
+    <div class="brand">
+      <b>夜の小箱</b>
+      <span id="tagline">睡不着的工具箱 · 模型在你自己的机器上</span>
+    </div>
+    <div class="clock" id="clock">--:--</div>
+    <div class="pill" id="modelPill">
+      <span class="dot"></span><span id="pillText">未加载</span>
+    </div>
+  </div>
+
+  <!-- 呼吸 + 倒计时 -->
+  <div class="grid g2">
+    <div class="card">
+      <h2>呼吸 · 4-7-8 <span class="mini" id="breathCount">0 轮</span></h2>
+      <div class="orb-wrap">
+        <div class="orb" id="orb">准备</div>
+        <button class="primary" id="breathBtn">开始</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>倒计时</h2>
+      <div class="timer-big" id="timerDisplay">00:00</div>
+      <div class="row" style="justify-content:center;gap:6px;margin-bottom:10px">
+        <button data-min="5" style="padding:6px 11px;font-size:12px">5</button>
+        <button data-min="10" style="padding:6px 11px;font-size:12px">10</button>
+        <button data-min="20" style="padding:6px 11px;font-size:12px">20</button>
+        <button data-min="45" style="padding:6px 11px;font-size:12px">45</button>
+      </div>
+      <div class="row" style="justify-content:center">
+        <button class="primary" id="timerToggle">开始</button>
+        <button id="timerReset">归零</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 白噪音 -->
+  <div class="card">
+    <h2>白噪音 <span class="mini">雨 + 空气</span></h2>
+    <div class="slider-row" style="margin-bottom:12px">
+      <label>音量</label>
+      <input type="range" id="vol" min="0" max="100" value="35">
+      <span class="hint" id="volLabel" style="min-width:22px;text-align:right">35</span>
+    </div>
+    <div class="row" style="gap:18px">
+      <label class="check"><input type="checkbox" id="rainOn" checked> 雨声</label>
+      <label class="check"><input type="checkbox" id="hissOn" checked> 空气声</label>
+      <button id="noiseBtn">播放</button>
+    </div>
+  </div>
+
+  <!-- 对话 -->
+  <div class="card">
+    <h2>
+      对话
+      <span class="mini" id="genMsg"></span>
+    </h2>
+    <div class="chat-shell">
+      <div id="chat">
+        <div class="msg sys">还没连接。去「模型」标签选一个 —— 推荐 API 连接。</div>
+      </div>
+      <div class="composer">
+        <textarea id="chatInput" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）" disabled></textarea>
+        <button class="primary" id="sendBtn" disabled>发送</button>
+      </div>
+      <div class="row" style="justify-content:space-between">
+        <span class="hint" id="sysShort">提示词：默认陪伴</span>
+        <div class="row" style="gap:6px">
+          <button id="openModel" style="padding:6px 11px;font-size:12px">模型</button>
+          <button id="openPrompt" style="padding:6px 11px;font-size:12px">提示词</button>
+          <button id="resetChat" style="padding:6px 11px;font-size:12px">清空</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 笔记 -->
+  <div class="card">
+    <h2>记一句 <span class="mini" id="noteHint">存在本地</span></h2>
+    <textarea id="noteInput" placeholder="现在在想什么…不用完整，半句也行。" style="min-height:78px"></textarea>
+    <div class="row" style="margin-top:10px;justify-content:space-between">
+      <span class="hint">写完可以丢给模型接着想</span>
+      <button class="primary" id="noteSave">存下</button>
+    </div>
+    <div class="notes" id="notes"></div>
+  </div>
+
+  <footer>
+    模型跑在你的设备上，对话不出浏览器。<br>
+    — 夜の小箱 × Local Kōbō
+  </footer>
+</div>
+
+<!-- ============ 模型抽屉 ============ -->
+<div class="overlay" id="modelSheet">
+  <div class="sheet">
+    <div class="sheet-head">
+      <h3>模型</h3>
+      <button class="close-x" data-close="modelSheet">×</button>
+    </div>
+
+    <div class="hint" id="envBox" style="margin-bottom:12px">正在探测环境…</div>
+
+    <div id="modelList"></div>
+
+    <!-- API 模式 -->
+    <div id="apiBox" style="display:none">
+      <div style="border-top:1px solid var(--line);padding-top:14px;margin-top:4px">
+        <div class="hint" style="margin-bottom:6px">服务商</div>
+        <select id="provSel" style="width:100%;margin-bottom:12px"></select>
+
+        <div class="hint" id="provNote" style="margin-bottom:12px;line-height:1.7"></div>
+
+        <div class="hint" style="margin-bottom:6px">API Key</div>
+        <input type="text" id="apiKey" placeholder="sk-..." autocomplete="off" spellcheck="false"
+               style="width:100%;margin-bottom:12px;font-family:ui-monospace,monospace;font-size:12px">
+
+        <div class="hint" style="margin-bottom:6px">Base URL</div>
+        <input type="text" id="apiBase" placeholder="https://api.deepseek.com"
+               style="width:100%;margin-bottom:12px;font-family:ui-monospace,monospace;font-size:12px">
+
+        <div class="hint" style="margin-bottom:6px">模型名</div>
+        <input type="text" id="apiModel" placeholder="deepseek-chat"
+               style="width:100%;margin-bottom:12px;font-family:ui-monospace,monospace;font-size:12px">
+
+        <div class="hint" style="margin-bottom:10px;line-height:1.7">
+          🔒 key 只保存在这台设备的浏览器里（localStorage），
+          直接发给你选的 service provider，不经过任何中间服务器。
+        </div>
+      </div>
+    </div>
+
+    <!-- 本地模型模式 -->
+    <div id="localBox" style="display:none">
+      <div class="bar"><i id="barFill"></i></div>
+      <div class="hint" id="loadMsg" style="margin-bottom:12px">
+        首次加载需要下载权重，之后浏览器会缓存。
+      </div>
+    </div>
+
+    <div class="row">
+      <button class="primary" id="loadBtn">下载并加载</button>
+      <button class="primary" id="connectBtn" style="display:none">保存并连接</button>
+      <button id="ejectBtn" style="display:none">断开</button>
+    </div>
+
+    <details>
+      <summary>缓存</summary>
+      <div class="row" style="margin-top:10px">
+        <button id="clearCache">清空模型缓存</button>
+        <span class="hint" id="cacheMsg"></span>
+      </div>
+    </details>
+  </div>
+</div>
+
+<!-- ============ 提示词抽屉 ============ -->
+<div class="overlay" id="promptSheet">
+  <div class="sheet">
+    <div class="sheet-head">
+      <h3>系统提示词</h3>
+      <button class="close-x" data-close="promptSheet">×</button>
+    </div>
+
+    <textarea id="sysPrompt" style="width:100%;min-height:150px;resize:vertical;line-height:1.7"></textarea>
+
+    <div class="row" style="margin-top:10px">
+      <button data-preset="default">默认陪伴</button>
+      <button data-preset="terse">简洁回答</button>
+      <button data-preset="trans">翻译/润色</button>
+      <button data-preset="note">陪着写笔记</button>
+      <button data-preset="clear">清空</button>
+      <span class="hint" id="sysSaved"></span>
+    </div>
+
+    <details open>
+      <summary>生成参数</summary>
+      <div class="row" style="margin-top:10px;gap:16px">
+        <label class="hint">温度 <input type="number" id="temp" min="0" max="2" step="0.1" value="0.8" style="width:60px"></label>
+        <label class="hint">最大 token <input type="number" id="maxTok" min="32" max="2048" step="32" value="512" style="width:72px"></label>
+        <label class="hint">上下文条数 <input type="number" id="histN" min="0" max="20" step="1" value="6" style="width:56px"></label>
+      </div>
+    </details>
+  </div>
+</div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

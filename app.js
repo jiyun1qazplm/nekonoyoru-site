@@ -1,0 +1,892 @@
+/* ============================================================
+   夜の小箱 · Local Kōbō
+   呼吸 / 白噪音 / 倒计时 / 笔记  ← 本地，零依赖
+   对话（WebLLM·WebGPU）        ← 可选，失败不影响上面
+   ============================================================ */
+
+const $ = (id) => document.getElementById(id);
+const LS = {
+  get(k, d){ try{ const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); }catch(e){ return d; } },
+  set(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); return true; }catch(e){ return false; } },
+};
+const pad = (n) => String(n).padStart(2, '0');
+const esc = (s) => String(s).replace(/[<>&]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]));
+
+/* ============================================================
+   0. 顶栏时钟
+   ============================================================ */
+function tickClock(){
+  const d = new Date();
+  $('clock').textContent = pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+tickClock();
+setInterval(tickClock, 15000);
+
+/* ============================================================
+   1. 呼吸 4-7-8
+   ============================================================ */
+const orb = $('orb');
+const breathBtn = $('breathBtn');
+const breathCount = $('breathCount');
+let breathing = false, breathTimer = null, rounds = 0, phase = 0;
+
+const PHASES = [
+  { label: '吸气', dur: 4.0, inflate: true  },
+  { label: '屏住', dur: 7.0, inflate: true  },
+  { label: '呼气', dur: 8.0, inflate: false },
+];
+
+function runPhase(){
+  const p = PHASES[phase % 3];
+  // 让 transition 的时长与实际阶段时长一致
+  orb.style.transitionDuration = p.dur + 's, ' + p.dur + 's';
+  orb.textContent = p.label;
+  orb.classList.toggle('in', p.inflate);
+
+  breathTimer = setTimeout(() => {
+    phase++;
+    if (phase % 3 === 0){
+      rounds++;
+      breathCount.textContent = rounds + ' 轮';
+    }
+    if (breathing) runPhase();
+  }, p.dur * 1000);
+}
+
+breathBtn.addEventListener('click', () => {
+  breathing = !breathing;
+  if (breathing){
+    breathBtn.textContent = '停下';
+    runPhase();
+  } else {
+    clearTimeout(breathTimer);
+    orb.textContent = '停';
+    orb.classList.remove('in');
+    breathBtn.textContent = '继续';
+  }
+});
+
+/* ============================================================
+   2. 白噪音（WebAudio 实时合成）
+   ============================================================ */
+let audioCtx = null, masterGain = null;
+let rainGain = null, hissGain = null;
+let noisePlaying = false;
+
+function makeNoise(ctx, seconds, brown){
+  const len = Math.floor(ctx.sampleRate * seconds);
+  const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+  const d = buf.getChannelData(0);
+  let last = 0;
+  for (let i = 0; i < len; i++){
+    const white = Math.random() * 2 - 1;
+    if (brown){
+      last = (last + 0.02 * white) / 1.02;
+      d[i] = last * 3.5;
+    } else {
+      d[i] = white;
+    }
+  }
+  return buf;
+}
+
+function buildNoise(){
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = 0;   // 从静音渐入，避免爆音
+  masterGain.connect(audioCtx.destination);
+
+  // 雨：带通白噪音
+  const rainSrc = audioCtx.createBufferSource();
+  rainSrc.buffer = makeNoise(audioCtx, 4, false);
+  rainSrc.loop = true;
+  const rainFilter = audioCtx.createBiquadFilter();
+  rainFilter.type = 'bandpass';
+  rainFilter.frequency.value = 1400;
+  rainFilter.Q.value = 0.7;
+  rainGain = audioCtx.createGain();
+  rainGain.gain.value = $('rainOn').checked ? 0.055 : 0;
+  rainSrc.connect(rainFilter).connect(rainGain).connect(masterGain);
+  rainSrc.start();
+
+  // 空气声：低通褐噪音
+  const hissSrc = audioCtx.createBufferSource();
+  hissSrc.buffer = makeNoise(audioCtx, 4, true);
+  hissSrc.loop = true;
+  const hissFilter = audioCtx.createBiquadFilter();
+  hissFilter.type = 'lowpass';
+  hissFilter.frequency.value = 700;
+  hissGain = audioCtx.createGain();
+  hissGain.gain.value = $('hissOn').checked ? 0.12 : 0;
+  hissSrc.connect(hissFilter).connect(hissGain).connect(masterGain);
+  hissSrc.start();
+}
+
+function ensureAudio(){
+  if (!audioCtx) buildNoise();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  return audioCtx;
+}
+
+$('noiseBtn').addEventListener('click', (e) => {
+  const ctx = ensureAudio();
+  noisePlaying = !noisePlaying;
+  const target = noisePlaying ? ($('vol').value / 100) : 0;
+  masterGain.gain.setTargetAtTime(target, ctx.currentTime, 0.18);
+  e.target.textContent = noisePlaying ? '暂停' : '播放';
+});
+
+$('vol').addEventListener('input', (e) => {
+  $('volLabel').textContent = e.target.value;
+  if (masterGain && noisePlaying){
+    masterGain.gain.setTargetAtTime(e.target.value / 100, audioCtx.currentTime, 0.05);
+  }
+});
+
+$('rainOn').addEventListener('change', (e) => {
+  if (rainGain) rainGain.gain.value = e.target.checked ? 0.055 : 0;
+});
+$('hissOn').addEventListener('change', (e) => {
+  if (hissGain) hissGain.gain.value = e.target.checked ? 0.12 : 0;
+});
+
+/* ============================================================
+   3. 倒计时
+   ============================================================ */
+const timerDisplay = $('timerDisplay');
+const timerToggle = $('timerToggle');
+let remain = 0, timerId = null, running = false;
+
+function renderTimer(){
+  timerDisplay.textContent = pad(Math.floor(remain / 60)) + ':' + pad(remain % 60);
+  timerDisplay.classList.toggle('low', remain > 0 && remain <= 30);
+}
+
+document.querySelectorAll('[data-min]').forEach(b => {
+  b.addEventListener('click', () => {
+    clearInterval(timerId); running = false;
+    timerToggle.textContent = '开始';
+    remain = parseInt(b.dataset.min, 10) * 60;
+    renderTimer();
+  });
+});
+
+function chime(){
+  try{
+    const ctx = ensureAudio();
+    const t = ctx.currentTime;
+    [660, 880].forEach((freq, i) => {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.value = freq;
+      g.gain.setValueAtTime(0.0001, t + i * 0.22);
+      o.connect(g).connect(ctx.destination);
+      g.gain.exponentialRampToValueAtTime(0.16, t + i * 0.22 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + i * 0.22 + 1.1);
+      o.start(t + i * 0.22); o.stop(t + i * 0.22 + 1.2);
+    });
+  }catch(e){}
+}
+
+timerToggle.addEventListener('click', () => {
+  if (remain <= 0) return;
+  running = !running;
+  if (running){
+    timerToggle.textContent = '暂停';
+    timerId = setInterval(() => {
+      remain--;
+      renderTimer();
+      if (remain <= 0){
+        clearInterval(timerId); running = false;
+        timerToggle.textContent = '开始';
+        timerDisplay.textContent = '00:00';
+        timerDisplay.classList.remove('low');
+        chime();
+      }
+    }, 1000);
+  } else {
+    clearInterval(timerId);
+    timerToggle.textContent = '继续';
+  }
+});
+
+$('timerReset').addEventListener('click', () => {
+  clearInterval(timerId); running = false; remain = 0;
+  timerToggle.textContent = '开始';
+  renderTimer();
+});
+
+renderTimer();
+
+/* ============================================================
+   4. 笔记
+   ============================================================ */
+const NOTE_KEY = 'night-box-notes-v1';
+const notesEl = $('notes');
+
+function loadNotes(){ return LS.get(NOTE_KEY, []); }
+function saveNotes(arr){ return LS.set(NOTE_KEY, arr); }
+
+function fmtTs(ts){
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function renderNotes(){
+  const arr = loadNotes();
+  if (!arr.length){
+    notesEl.innerHTML = '<div class="hint">还什么都没写。</div>';
+    return;
+  }
+  notesEl.innerHTML = arr.map((n, i) => `
+    <div class="note">
+      <span class="t">${fmtTs(n.ts)}</span>${esc(n.text)}
+      <div class="acts">
+        <button data-ask="${i}">问模型</button>
+        <button data-del="${i}">删</button>
+      </div>
+    </div>`).join('');
+
+  notesEl.querySelectorAll('[data-ask]').forEach(b => {
+    b.addEventListener('click', () => {
+      const n = loadNotes()[+b.dataset.ask];
+      if (!n) return;
+      if (!engine){
+        addMsg('sys', '模型还没加载 —— 点右上角胶囊去加载一个。');
+        openSheet('modelSheet');
+        return;
+      }
+      addMsg('sys', '把这条笔记发给模型了');
+      ask(`我写下了这么一段，你读一下，不用点评，顺着往下说或问一句就行：\n\n"${n.text}"`);
+    });
+  });
+
+  notesEl.querySelectorAll('[data-del]').forEach(b => {
+    b.addEventListener('click', () => {
+      const arr = loadNotes();
+      arr.splice(+b.dataset.del, 1);
+      saveNotes(arr);
+      renderNotes();
+    });
+  });
+}
+
+$('noteSave').addEventListener('click', () => {
+  const text = $('noteInput').value.trim();
+  if (!text) return;
+  const arr = loadNotes();
+  arr.unshift({ ts: Date.now(), text });
+  if (saveNotes(arr)){
+    $('noteInput').value = '';
+    $('noteHint').textContent = '已存 ' + arr.length + ' 条';
+    renderNotes();
+  } else {
+    $('noteHint').textContent = '存不进去（浏览器禁止本地存储）';
+  }
+});
+renderNotes();
+
+/* ============================================================
+   5. 抽屉控制
+   ============================================================ */
+function openSheet(id){ $(id).classList.add('show'); }
+function closeSheet(id){ $(id).classList.remove('show'); }
+
+document.querySelectorAll('[data-close]').forEach(b => {
+  b.addEventListener('click', () => closeSheet(b.dataset.close));
+});
+document.querySelectorAll('.overlay').forEach(ov => {
+  ov.addEventListener('click', (e) => { if (e.target === ov) ov.classList.remove('show'); });
+});
+$('openModel').addEventListener('click', () => openSheet('modelSheet'));
+$('openPrompt').addEventListener('click', () => openSheet('promptSheet'));
+$('modelPill').addEventListener('click', () => openSheet('modelSheet'));
+
+/* ============================================================
+   6. 提示词
+   ============================================================ */
+const PRESETS = {
+  default: {
+    label: '默认陪伴',
+    text: `你现在是一个安静、有点温度的对话对象。
+说话自然，不要用列表和标题，不要"首先/其次/总之"这种结构。
+不要刻意讨好，也不要说教。对方说什么就接什么，可以短。
+遇到情绪不好的人，先陪着，不要急着给建议。`,
+  },
+  terse: {
+    label: '简洁回答',
+    text: `只回答被问到的内容。能一句话说清就一句话。
+不要开场白，不要总结，不要客套。不知道就说不知道。`,
+  },
+  trans: {
+    label: '翻译/润色',
+    text: `你是一个翻译和润色助手。
+把用户给的内容在日文和中文之间转换，保持语气和细微差别。
+只输出结果，不要解释。如果原文有歧义，先给出最自然的一版。`,
+  },
+  note: {
+    label: '陪着写笔记',
+    text: `你在陪一个人整理深夜写下的零碎句子。
+他写的东西通常不完整、没头没尾。你不要总结、不要列点、不要给建议。
+读出那句话里没说出口的部分，然后只问一句，把话往下引。
+最多三句。`,
+  },
+};
+
+const sysEl = $('sysPrompt');
+let currentPreset = LS.get('lk-preset', 'default');
+
+function applyPreset(key){
+  if (key === 'clear'){
+    sysEl.value = '';
+    currentPreset = 'custom';
+  } else {
+    sysEl.value = PRESETS[key].text;
+    currentPreset = key;
+  }
+  persistPrompt();
+  syncSysShort();
+}
+
+function persistPrompt(){
+  LS.set('lk-sys', sysEl.value);
+  LS.set('lk-preset', currentPreset);
+}
+
+function syncSysShort(){
+  const name = PRESETS[currentPreset]?.label || (sysEl.value.trim() ? '自定义' : '空');
+  $('sysShort').textContent = '提示词：' + name;
+}
+
+// 初始化
+const savedSys = LS.get('lk-sys', null);
+sysEl.value = savedSys === null ? PRESETS.default.text : savedSys;
+sysEl.addEventListener('input', () => {
+  currentPreset = 'custom';
+  persistPrompt();
+  syncSysShort();
+  $('sysSaved').textContent = '已保存';
+  clearTimeout(sysEl._t);
+  sysEl._t = setTimeout(() => $('sysSaved').textContent = '', 1200);
+});
+document.querySelectorAll('[data-preset]').forEach(b => {
+  b.addEventListener('click', () => applyPreset(b.dataset.preset));
+});
+syncSysShort();
+
+/* ============================================================
+   7. 模型
+   ============================================================ */
+/* ------------------------------------------------------------
+   1) API 模式（默认）—— 用用户自己的 key，直连服务商
+   2) 本地模型模式 —— WebLLM + WebGPU，需要设备支持
+   ------------------------------------------------------------ */
+
+const PROVIDERS = {
+  deepseek: {
+    label: 'DeepSeek',
+    base: 'https://api.deepseek.com',
+    model: 'deepseek-chat',
+    keyUrl: 'https://platform.deepseek.com/api_keys',
+    note: '国内可直连，不用翻墙。约 1 元 / 百万 token。',
+  },
+  openai: {
+    label: 'OpenAI',
+    base: 'https://api.openai.com',
+    model: 'gpt-4o-mini',
+    keyUrl: 'https://platform.openai.com/api-keys',
+    note: '需要能访问 openai.com。',
+  },
+  gemini: {
+    label: 'Gemini',
+    base: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    model: 'gemini-2.0-flash',
+    keyUrl: 'https://aistudio.google.com/apikey',
+    note: '有免费额度。地址是 OpenAI 兼容层。',
+  },
+  moonshot: {
+    label: 'Moonshot / Kimi',
+    base: 'https://api.moonshot.cn',
+    model: 'moonshot-v1-8k',
+    keyUrl: 'https://platform.moonshot.cn/console/api-keys',
+    note: '国内可直连。',
+  },
+  custom: {
+    label: '自定义（OpenAI 兼容）',
+    base: '',
+    model: '',
+    keyUrl: '',
+    note: '填入任何兼容 /chat/completions 的地址。',
+  },
+};
+
+const MODELS = [
+  {
+    id: 'api',
+    name: 'API 连接（推荐）',
+    desc: '用你自己的 key 直连服务商 · 不占流量 · 学习机也能用',
+    tier: 'api',
+    api: true,
+  },
+  { id: 'Qwen2.5-0.5B-Instruct-q4f16_1-MLC', name: 'Qwen2.5 0.5B（本地）', desc: '约 0.3 GB · 需要 WebGPU，学习机大概率不行', tier: 'low' },
+  { id: 'Qwen2.5-1.5B-Instruct-q4f16_1-MLC', name: 'Qwen2.5 1.5B（本地）', desc: '约 1.0 GB · 中文更好，仍需 WebGPU', tier: 'low' },
+  { id: 'Qwen2.5-3B-Instruct-q4f16_1-MLC', name: 'Qwen2.5 3B（本地）', desc: '约 1.9 GB', tier: 'mid' },
+  { id: 'Qwen2.5-7B-Instruct-q4f16_1-MLC', name: 'Qwen2.5 7B（本地）', desc: '约 4.4 GB · 手机基本吃不下', tier: 'high' },
+  { id: 'Llama-3.2-1B-Instruct-q4f16_1-MLC', name: 'Llama 3.2 1B（本地）', desc: '约 0.7 GB · 英文强', tier: 'low' },
+  { id: 'Llama-3.2-3B-Instruct-q4f16_1-MLC', name: 'Llama 3.2 3B（本地）', desc: '约 1.9 GB', tier: 'mid' },
+  { id: 'Phi-3.5-mini-instruct-q4f16_1-MLC', name: 'Phi-3.5 mini（本地）', desc: '约 2.2 GB', tier: 'mid' },
+  { id: 'gemma-2-2b-it-q4f16_1-MLC', name: 'Gemma 2 2B（本地）', desc: '约 1.4 GB', tier: 'mid' },
+  { id: 'gemma3-1b-it-q4f16_1-MLC', name: 'Gemma 3 1B（本地）', desc: '约 0.7 GB', tier: 'low' },
+  {
+    id: 'gemma-4-E2B-it-q4f32_1-MLC', name: 'Gemma 4 E2B（本地）',
+    desc: '2.83 GB · 需 192MB 缓冲，手机基本不可能',
+    tier: 'high',
+    req: { buf: 201326592, vram: 3862.72, f16: false },
+  },
+];
+
+let selectedModel = LS.get('lk-model', 'api');
+let gpuLimits = null;
+
+/* --- API 配置（只存在本机 localStorage） --- */
+let apiCfg = LS.get('lk-api', {
+  provider: 'deepseek',
+  base: PROVIDERS.deepseek.base,
+  model: PROVIDERS.deepseek.model,
+  key: '',
+});
+
+/* --- 环境探测 --- */
+async function probeEnv(){
+  const box = $('envBox');
+  if (!navigator.gpu){
+    box.innerHTML = '<span class="err">✗ 这个浏览器没有 WebGPU，本地模型跑不了。</span><br>'
+      + '<span class="hint">呼吸、白噪音、倒计时、笔记仍然全部可用。</span>';
+    return false;
+  }
+  let ad;
+  try{ ad = await navigator.gpu.requestAdapter(); }catch(e){ ad = null; }
+  if (!ad){
+    box.innerHTML = '<span class="err">✗ 拿不到 GPU 适配器。</span>';
+    return false;
+  }
+  const info = ad.info || {};
+  gpuLimits = {
+    buf: ad.limits.maxStorageBufferBindingSize,
+    maxBuf: ad.limits.maxBufferSize,
+    f16: ad.features.has('shader-f16'),
+    vendor: (info.vendor || '?') + ' / ' + (info.architecture || info.description || '?'),
+  };
+  box.innerHTML = [
+    '<span class="ok">✓ WebGPU 可用</span>',
+    '适配器 <code>' + esc(gpuLimits.vendor) + '</code> · shader-f16 <code>' + (gpuLimits.f16 ? '支持' : '不支持') + '</code>',
+    'storage buffer 上限 <code>' + (gpuLimits.buf / 1048576).toFixed(0) + ' MB</code>',
+  ].join('<br>');
+  return true;
+}
+
+/* --- 渲染模型列表 --- */
+function renderModelList(){
+  const list = $('modelList');
+  list.innerHTML = MODELS.map(m => {
+    const sel = m.id === selectedModel;
+    let flag = '';
+    if (m.api){
+      flag = apiCfg.key
+        ? '<span class="flag ok">✓ 已配置 · ' + esc(PROVIDERS[apiCfg.provider]?.label || apiCfg.provider) + ' / ' + esc(apiCfg.model) + '</span>'
+        : '<span class="flag warn">⚠ 还没填 key —— 点下面「配置 API」</span>';
+    }
+    if (m.req && gpuLimits){
+      const okBuf = gpuLimits.buf >= m.req.buf;
+      const okF16 = !m.req.f16 || gpuLimits.f16;
+      if (!okBuf){
+        flag = '<span class="flag err">✗ 需要 ' + (m.req.buf / 1048576) + ' MB 缓冲，本机只有 '
+             + (gpuLimits.buf / 1048576).toFixed(0) + ' MB — 大概率加载失败</span>';
+      } else if (!okF16){
+        flag = '<span class="flag err">✗ 本机不支持 shader-f16</span>';
+      } else {
+        flag = '<span class="flag ok">✓ 这台机器够</span>';
+      }
+    }
+    return `
+      <div class="model-row ${sel ? 'sel' : ''}" data-model="${m.id}">
+        <div class="name">${esc(m.name)}</div>
+        <div class="desc">${esc(m.desc)}</div>
+        ${flag}
+      </div>`;
+  }).join('');
+
+  list.querySelectorAll('[data-model]').forEach(el => {
+    el.addEventListener('click', () => {
+      selectedModel = el.dataset.model;
+      LS.set('lk-model', selectedModel);
+      renderModelList();
+      syncSheetForMode();
+    });
+  });
+}
+
+/* --- 根据当前模式切换抽屉里的控件 --- */
+function syncSheetForMode(){
+  const isApi = selectedModel === 'api';
+  $('apiBox').style.display     = isApi ? '' : 'none';
+  $('localBox').style.display   = isApi ? 'none' : '';
+  $('envBox').style.display     = isApi ? 'none' : '';
+  $('loadBtn').style.display    = isApi ? 'none' : '';
+  $('connectBtn').style.display = isApi ? '' : 'none';
+  $('ejectBtn').style.display   =
+    (!isApi && engine) ? '' : (isApi && apiReady) ? '' : 'none';
+}
+
+/* --- API 表单 --- */
+let apiReady = false;
+
+// 填充服务商下拉
+$('provSel').innerHTML = Object.entries(PROVIDERS)
+  .map(([k, p]) => `<option value="${k}">${esc(p.label)}</option>`).join('');
+
+function fillApiForm(){
+  $('provSel').value = apiCfg.provider;
+  $('apiBase').value = apiCfg.base;
+  $('apiModel').value = apiCfg.model;
+  $('apiKey').value = apiCfg.key;
+  const p = PROVIDERS[apiCfg.provider] || PROVIDERS.custom;
+  $('provNote').innerHTML = esc(p.note)
+    + (p.keyUrl ? '<br>申请 key：<a href="' + p.keyUrl + '" target="_blank" rel="noopener" style="color:#7aa2f7">' + esc(p.keyUrl) + '</a>' : '');
+  $('apiBase').disabled = apiCfg.provider !== 'custom';
+  $('apiModel').disabled = apiCfg.provider !== 'custom';
+}
+
+$('provSel').addEventListener('change', (e) => {
+  const p = PROVIDERS[e.target.value];
+  $('apiBase').value = p.base;
+  $('apiModel').value = p.model;
+  $('apiBase').disabled = e.target.value !== 'custom';
+  $('apiModel').disabled = e.target.value !== 'custom';
+  $('provNote').innerHTML = esc(p.note)
+    + (p.keyUrl ? '<br>申请 key：<a href="' + p.keyUrl + '" target="_blank" rel="noopener" style="color:#7aa2f7">' + esc(p.keyUrl) + '</a>' : '');
+});
+
+$('connectBtn').addEventListener('click', () => {
+  apiCfg = {
+    provider: $('provSel').value,
+    base: $('apiBase').value.trim().replace(/\/+$/, ''),
+    model: $('apiModel').value.trim(),
+    key: $('apiKey').value.trim(),
+  };
+  const showErr = (m) => { $('provNote').innerHTML += '<br><span class="err">' + m + '</span>'; };
+  if (!apiCfg.key){ showErr('还没填 API key。'); return; }
+  if (!apiCfg.base || !apiCfg.model){ showErr('Base URL 和模型名都要填。'); return; }
+
+  LS.set('lk-api', apiCfg);
+  apiReady = true;
+  setPill('on', 'API · ' + (PROVIDERS[apiCfg.provider]?.label || 'custom'));
+  setReady(true);
+  renderModelList();
+  syncSheetForMode();
+  addMsg('sys', '已连上 ' + apiCfg.model + '。');
+  closeSheet('modelSheet');
+});
+
+/* --- WebLLM 运行时（多 CDN 兜底） --- */
+async function importWebLLM(){
+  const urls = [
+    'https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/lib/index.js',
+    'https://esm.sh/@mlc-ai/web-llm@0.2.89',
+    'https://unpkg.com/@mlc-ai/web-llm@0.2.89/lib/index.js',
+  ];
+  let last;
+  for (const u of urls){
+    try{
+      $('loadMsg').innerHTML = '<span class="hint">取运行时：' + esc(u.split('/')[2]) + '…</span>';
+      return await import(/* @vite-ignore */ u);
+    }catch(e){ last = e; }
+  }
+  throw new Error('WebLLM 运行时取不到：' + (last?.message || '未知'));
+}
+
+/* --- 引擎状态 --- */
+let engine = null;
+let loading = false;
+const pill = $('modelPill');
+const pillText = $('pillText');
+const loadBtn = $('loadBtn');
+const barFill = $('barFill');
+const loadMsg = $('loadMsg');
+const chatInput = $('chatInput');
+const sendBtn = $('sendBtn');
+const chatEl = $('chat');
+
+function setPill(state, text){
+  pill.classList.remove('on', 'load');
+  if (state) pill.classList.add(state);
+  pillText.textContent = text;
+}
+
+function setReady(on){
+  chatInput.disabled = !on;
+  sendBtn.disabled = !on;
+  $('ejectBtn').style.display = on ? '' : 'none';
+  loadBtn.disabled = on;
+}
+
+loadBtn.addEventListener('click', async () => {
+  if (loading) return;
+  const ok = await probeEnv();
+  renderModelList();
+  if (!ok){
+    loadMsg.innerHTML = '<span class="err">环境不支持 WebGPU，无法加载本地模型。</span><br>'
+      + '<span class="hint">改用上面那个「API 连接」就行。</span>';
+    return;
+  }
+
+  loading = true;
+  loadBtn.disabled = true;
+  setPill('load', '加载中…');
+  barFill.style.width = '0%';
+
+  try{
+    const webllm = await importWebLLM();
+    loadMsg.innerHTML = '<span class="hint">准备加载 <b>' + esc(selectedModel) + '</b>…</span>';
+
+    engine = await webllm.CreateMLCEngine(selectedModel, {
+      initProgressCallback: (r) => {
+        const pct = Math.round((r.progress || 0) * 100);
+        barFill.style.width = Math.max(2, pct) + '%';
+        loadMsg.innerHTML = '<span class="hint">' + esc(r.text || '加载中…') + '</span>';
+      },
+      logLevel: 'WARN',
+    });
+
+    barFill.style.width = '100%';
+    setPill('on', (MODELS.find(m => m.id === selectedModel)?.name || '已加载'));
+    loadMsg.innerHTML = '<span class="ok">✓ 已加载</span> <span class="hint">现在完全离线可用了。</span>';
+    setReady(true);
+    addMsg('sys', '本地模型起来了。');
+    closeSheet('modelSheet');
+  }catch(e){
+    console.error(e);
+    setPill(null, '未加载');
+    barFill.style.width = '0%';
+    const msg = String(e?.message || e);
+    let hint = '可以换个小一点的模型再试。';
+    if (/buffer|StorageBuffer|binding size|limit/i.test(msg)){
+      hint = '缓冲区上限不足。这台设备给不出来，换个更小的模型，或者直接用 API 连接。';
+    } else if (/memory|OOM|alloc|out of/i.test(msg)){
+      hint = '显存不够。';
+    } else if (/fetch|network|Failed to load|CORS/i.test(msg)){
+      hint = '权重下载失败。试试开 VPN —— HuggingFace 在国内经常被断。';
+    }
+    loadMsg.innerHTML = '<span class="err">加载失败：' + esc(msg) + '</span><br><span class="hint">' + hint + '</span>';
+  }finally{
+    loading = false;
+    loadBtn.disabled = false;
+  }
+});
+
+$('ejectBtn').addEventListener('click', () => {
+  engine = null;
+  apiReady = false;
+  setReady(false);
+  setPill(null, '未连接');
+  loadBtn.disabled = false;
+  loadMsg.innerHTML = '<span class="hint">已断开。</span>';
+  syncSheetForMode();
+});
+
+$('clearCache').addEventListener('click', async () => {
+  const msg = $('cacheMsg');
+  try{
+    const keys = await caches.keys();
+    const hit = keys.filter(k => /mlc|webllm|huggingface/i.test(k));
+    for (const k of hit) await caches.delete(k);
+    msg.textContent = '清掉 ' + hit.length + ' 个缓存';
+    engine = null;
+    setReady(false);
+    setPill(null, '未加载');
+  }catch(e){ msg.textContent = '失败：' + e.message; }
+});
+
+/* ============================================================
+   8. 对话
+   ============================================================ */
+let history = [];
+
+function addMsg(role, text){
+  const d = document.createElement('div');
+  d.className = 'msg ' + (role === 'user' ? 'user' : role === 'system' ? 'sys' : 'bot');
+  d.textContent = text;
+  chatEl.appendChild(d);
+  chatEl.scrollTop = chatEl.scrollHeight;
+  return d;
+}
+
+function syncInputHeight(){
+  chatInput.style.height = 'auto';
+  chatInput.style.height = Math.min(120, chatInput.scrollHeight) + 'px';
+}
+chatInput.addEventListener('input', syncInputHeight);
+
+chatInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing){
+    e.preventDefault();
+    sendCurrent();
+  }
+});
+sendBtn.addEventListener('click', sendCurrent);
+
+function sendCurrent(){
+  const text = chatInput.value.trim();
+  if (!text) return;
+  if (!engine && !apiReady) return;
+  chatInput.value = '';
+  syncInputHeight();
+  ask(text);
+}
+
+/* ------------------------------------------------------------
+   两条通路：
+   - engine 存在        → WebLLM，本地推理
+   - apiReady 为真      → 走服务商 API，流式 SSE
+   ------------------------------------------------------------ */
+async function askApi(msgs, bubble, onFirst){
+  const res = await fetch(apiCfg.base + '/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + apiCfg.key,
+    },
+    body: JSON.stringify({
+      model: apiCfg.model,
+      messages: msgs,
+      temperature: parseFloat($('temp').value || '0.8'),
+      max_tokens: parseInt($('maxTok').value || '512', 10),
+      stream: true,
+    }),
+  });
+
+  if (!res.ok){
+    let detail = '';
+    try{ detail = (await res.text()).slice(0, 300); }catch(e){}
+    throw new Error('HTTP ' + res.status + (detail ? ' · ' + detail : ''));
+  }
+  if (!res.body) throw new Error('这个浏览器不支持流式读取');
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  let full = '';
+
+  while (true){
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+
+    const lines = buf.split('\n');
+    buf = lines.pop() || '';
+
+    for (const line of lines){
+      const t = line.trim();
+      if (!t || !t.startsWith('data:')) continue;
+      const payload = t.slice(5).trim();
+      if (payload === '[DONE]') continue;
+      try{
+        const j = JSON.parse(payload);
+        const delta = j.choices?.[0]?.delta?.content || '';
+        if (delta){
+          if (!full) onFirst && onFirst();
+          full += delta;
+          bubble.textContent = full;
+          chatEl.scrollTop = chatEl.scrollHeight;
+        }
+      }catch(e){ /* 跳过不完整的分片 */ }
+    }
+  }
+  return full;
+}
+
+async function ask(text){
+  if (!engine && !apiReady) return;
+  addMsg('user', text);
+
+  const n = Math.max(0, parseInt($('histN').value || '0', 10));
+  const sys = sysEl.value.trim();
+  const msgs = [];
+  if (sys) msgs.push({ role: 'system', content: sys });
+  history.slice(-n * 2).forEach(m => msgs.push(m));
+  msgs.push({ role: 'user', content: text });
+
+  const bubble = addMsg('bot', '');
+  sendBtn.disabled = true;
+  chatInput.disabled = true;
+  $('genMsg').textContent = '生成中…';
+
+  let full = '';
+  const t0 = performance.now();
+  let firstTokenAt = 0;
+  const onFirst = () => { if (!firstTokenAt) firstTokenAt = performance.now(); };
+
+  try{
+    if (engine){
+      const stream = await engine.chat.completions.create({
+        messages: msgs,
+        temperature: parseFloat($('temp').value || '0.8'),
+        max_tokens: parseInt($('maxTok').value || '512', 10),
+        stream: true,
+      });
+      for await (const chunk of stream){
+        const delta = chunk.choices?.[0]?.delta?.content || '';
+        if (delta){
+          onFirst();
+          full += delta;
+          bubble.textContent = full;
+          chatEl.scrollTop = chatEl.scrollHeight;
+        }
+      }
+    } else {
+      full = await askApi(msgs, bubble, onFirst);
+    }
+
+    const dt = (performance.now() - t0) / 1000;
+    const ttft = firstTokenAt ? ((firstTokenAt - t0) / 1000).toFixed(1) : '—';
+    const meta = document.createElement('span');
+    meta.className = 'meta';
+    meta.textContent = `${full.length} 字 · ${dt.toFixed(1)}s · 首字 ${ttft}s`;
+    bubble.appendChild(meta);
+
+    $('genMsg').textContent = '';
+  }catch(e){
+    bubble.textContent = '［出错了：' + (e?.message || e) + '］';
+    $('genMsg').textContent = '';
+  }finally{
+    sendBtn.disabled = false;
+    chatInput.disabled = false;
+  }
+
+  history.push({ role: 'user', content: text });
+  if (full) history.push({ role: 'assistant', content: full });
+}
+
+$('resetChat').addEventListener('click', () => {
+  history = [];
+  chatEl.innerHTML = '<div class="msg sys">对话已清空，提示词还在。</div>';
+});
+
+/* ============================================================
+   9. 启动
+   ============================================================ */
+(async () => {
+  const ok = await probeEnv().catch(() => false);
+  fillApiForm();
+  renderModelList();
+  syncSheetForMode();
+
+  // 之前存过 key，就直接进可用状态
+  if (apiCfg.key && selectedModel === 'api'){
+    apiReady = true;
+    setPill('on', 'API · ' + (PROVIDERS[apiCfg.provider]?.label || 'custom'));
+    setReady(true);
+  } else {
+    setPill(null, '未连接');
+    setReady(false);
+  }
+})();
