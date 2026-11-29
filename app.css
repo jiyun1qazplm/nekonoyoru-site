@@ -277,3 +277,11 @@ footer{
 @media (prefers-reduced-motion:reduce){
   .card.focus-flash{transition:none}
 }
+
+/* 首字到达前的思考占位 */
+.thinking{
+  display:inline-block;color:var(--faint);letter-spacing:.18em;
+  animation:thinkPulse 1.2s ease-in-out infinite;
+}
+@keyframes thinkPulse{0%,100%{opacity:.35}50%{opacity:1}}
+@media (prefers-reduced-motion:reduce){.thinking{animation:none;opacity:.7}}

@@ -544,6 +544,9 @@ const PROVIDERS = {
     model: 'gemini-2.0-flash',
     keyUrl: 'https://aistudio.google.com/apikey',
     note: '有免费额度。地址是 OpenAI 兼容层。',
+    // OpenAI 兼容层没有 /models，改用原生接口并走 ?key=
+    modelsUrl: 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200',
+    modelsAuth: 'query',
   },
   moonshot: {
     label: 'Moonshot / Kimi',
@@ -702,6 +705,7 @@ function modelListUrl(base){
 
 function errText(e){
   const raw = String(e?.message || e);
+  if (raw === 'TIMEOUT') return '等太久了（15 秒）：这个地址连不通，检查网址或网络。';
   // 明确区分「被浏览器拦住」与「服务端拒绝」，避免用户误以为 key 错了
   if (e?.name === 'TypeError' || /Failed to fetch|NetworkError|Load failed/i.test(raw)){
     return '连不上这个地址：可能是网址写错、服务商不允许浏览器直接访问（CORS），或需要代理。';
@@ -718,12 +722,23 @@ function pickModelNames(json){
             : Array.isArray(json) ? json : [];
   const out = [];
   for (const it of arr){
-    const id = typeof it === 'string' ? it : (it?.id || it?.name || it?.model);
-    if (id && !out.includes(id)) out.push(String(id));
+    let id = typeof it === 'string' ? it : (it?.id || it?.name || it?.model);
+    if (!id) continue;
+    id = String(id);
+    // Gemini 原生接口返回 "models/gemini-2.0-flash"，OpenAI 兼容层要短名
+    if (id.startsWith('models/')) id = id.slice(7);
+    // 部分服务商会返回带 "tunedModels/" 之类的路径前缀
+    if (id.includes('/') && /^[a-z]+Models\//i.test(id)) id = id.split('/').slice(1).join('/');
+    if (!out.includes(id)) out.push(id);
   }
   // 聊天场景优先把 embedding / 语音 / 图像类模型排到后面
   const rank = (id) => /embed|rerank|whisper|tts|audio|dall|image|moderation|vision-only/i.test(id) ? 1 : 0;
   return out.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+}
+
+// 当前服务商配置里若指定了 modelsUrl 就用它（如 Gemini 的 OpenAI 兼容层无 /models）
+function currentProviderDef(){
+  return PROVIDERS[$('provSel').value] || PROVIDERS.custom;
 }
 
 async function fetchModels(force){
@@ -750,10 +765,38 @@ async function fetchModels(force){
   $('fetchModelsBtn').disabled = true;
   msg.innerHTML = '<span class="hint">正在读取模型列表…</span>';
 
+  const def = currentProviderDef();
+  const url = def.modelsUrl || modelListUrl(base);
+  const useQueryAuth = def.modelsAuth === 'query';
+  // 自定义端点额外探测「地址已含 /v1」的情况，避免多看一个 404
+  const urls = useQueryAuth ? [url] : [url];
+  if (!def.modelsUrl && !/\/v\d+[a-z]*$/i.test(base) && /custom/.test($('provSel').value)){
+    urls.push(base + '/models');
+  }
+
   try{
-    const res = await fetch(modelListUrl(base), {
-      headers: { 'Authorization': 'Bearer ' + key, 'Accept': 'application/json' },
-    });
+    let res = null, lastErr = null;
+    for (const u of urls){
+      const sep = u.includes('?') ? '&' : '?';
+      const full = useQueryAuth ? u + sep + 'key=' + encodeURIComponent(key) : u;
+      // 加超时，避免网络不通时一直转圈
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 15000);
+      try{
+        const r = await fetch(full, {
+          signal: ctrl.signal,
+          headers: useQueryAuth
+            ? { 'Accept': 'application/json' }
+            : { 'Authorization': 'Bearer ' + key, 'Accept': 'application/json' },
+        });
+        if (r.status === 404 && urls.length > 1){ lastErr = r; continue; }
+        res = r; break;
+      }catch(err){
+        if (err?.name === 'AbortError') throw new Error('TIMEOUT');
+        throw err;
+      }finally{ clearTimeout(timer); }
+    }
+    if (!res) res = lastErr;
     if (!res.ok){
       let detail = '';
       try{ detail = (await res.text()).slice(0, 160); }catch(e){}
@@ -771,6 +814,8 @@ async function fetchModels(force){
     const keep = names.includes(apiCfg.model) ? apiCfg.model : names[0];
     sel.value = keep;
     $('apiModel').value = keep;
+    // 列表到手后统一用下拉选择，收起手填框（自定义端点本来就隐藏）
+    syncProviderFields($('provSel').value === 'custom');
     msg.innerHTML = '<span class="ok">✓ 找到 ' + names.length + ' 个模型，选一个就行</span>' + (force ? '' : '<br><span class="hint">已自动填入第一个，你可以改选。</span>');
   }catch(e){
     msg.innerHTML = '<span class="err">✗ ' + esc(errText(e)) + '</span><br><span class="hint">也可以直接手填模型名。</span>';
@@ -808,8 +853,9 @@ $('fetchModelsBtn').addEventListener('click', () => fetchModels(true));
 /* --- 表单同步 --- */
 function syncProviderFields(isCustom){
   $('apiModel').disabled = !isCustom;
-  $('apiModel').style.display = isCustom ? 'none' : '';
-  $('customModelBox').style.display = isCustom ? '' : 'none';
+  // 获取列表之后，模型统一由下拉框选择，手填框就收起来
+  $('apiModel').style.display = (isCustom || listState.models.length) ? 'none' : '';
+  $('customModelBox').style.display = '';
   $('apiBase').disabled = !isCustom;
 }
 
@@ -823,12 +869,12 @@ function fillApiForm(){
     + (p.keyUrl ? '<br>申请 key：<a href="' + p.keyUrl + '" target="_blank" rel="noopener" style="color:#7aa2f7">' + esc(p.keyUrl) + '</a>' : '');
   syncProviderFields(apiCfg.provider === 'custom');
 
-  // 自定义端点且已存过 key：进抽屉就自动读一次模型列表，不用再点
-  if (apiCfg.provider === 'custom' && apiCfg.base && apiCfg.key){
+  // 已存过 key：进抽屉就自动读一次模型列表，不用再点
+  if (apiCfg.base && apiCfg.key){
     fetchModels(false);
   } else {
     $('fetchModelsMsg').textContent = '';
-    if (apiCfg.provider === 'custom') $('modelCount').textContent = '';
+    $('modelCount').textContent = '';
   }
 }
 
@@ -844,8 +890,9 @@ $('provSel').addEventListener('change', (e) => {
   $('modelCount').textContent = '';
   $('provNote').innerHTML = esc(p.note)
     + (p.keyUrl ? '<br>申请 key：<a href="' + p.keyUrl + '" target="_blank" rel="noopener" style="color:#7aa2f7">' + esc(p.keyUrl) + '</a>' : '');
-  // 切到自定义时，如果 key 已填就顺手拉一次列表
-  if (e.target.value === 'custom') fetchModels(false);
+  // 切换服务商后，如果 key 已填就顺手拉一次该服务商的模型列表
+  if ($('apiKey').value.trim()) fetchModels(false);
+  else syncProviderFields(e.target.value === 'custom');
 });
 
 $('connectBtn').addEventListener('click', () => {
@@ -1036,7 +1083,31 @@ function sendCurrent(){
    - engine 存在        → WebLLM，本地推理
    - apiReady 为真      → 走服务商 API，流式 SSE
    ------------------------------------------------------------ */
+// 是否使用流式输出（默认开启，用户可在「生成参数」里关掉）
+const STREAM_KEY = 'lk-stream';
+function initStreamToggle(){
+  const el = $('streamOn');
+  if (!el) return;
+  el.checked = LS.get(STREAM_KEY, true) !== false;
+  el.addEventListener('change', () => {
+    LS.set(STREAM_KEY, el.checked);
+    $('streamHint').textContent = el.checked
+      ? '关掉后等整段生成完再一次性显示，适合网络不稳或服务商不支持 SSE 时。'
+      : '已关闭流式：等整段生成完再显示。如果服务商不支持流式，这样更稳。';
+  });
+  $('streamHint').textContent = el.checked
+    ? '关掉后等整段生成完再一次性显示，适合网络不稳或服务商不支持 SSE 时。'
+    : '已关闭流式：等整段生成完再显示。如果服务商不支持流式，这样更稳。';
+}
+initStreamToggle();
+
+function streamEnabled(){
+  const el = $('streamOn');
+  return el ? el.checked : true;
+}
+
 async function askApi(msgs, bubble, onFirst){
+  const wantStream = streamEnabled();
   const res = await fetch(apiCfg.base + '/chat/completions', {
     method: 'POST',
     headers: {
@@ -1048,7 +1119,7 @@ async function askApi(msgs, bubble, onFirst){
       messages: msgs,
       temperature: parseFloat($('temp').value || '0.8'),
       max_tokens: parseInt($('maxTok').value || '512', 10),
-      stream: true,
+      stream: wantStream,
     }),
   });
 
@@ -1057,6 +1128,33 @@ async function askApi(msgs, bubble, onFirst){
     try{ detail = (await res.text()).slice(0, 300); }catch(e){}
     throw new Error('HTTP ' + res.status + (detail ? ' · ' + detail : ''));
   }
+
+  // 非流式：整段返回，一次显示
+  if (!wantStream){
+    const j = await res.json().catch(() => null);
+    if (!j) throw new Error('返回的不是合法 JSON（这个服务可能只支持流式）。');
+    if (j.error) throw new Error(j.error.message || JSON.stringify(j.error).slice(0, 200));
+    const text = j.choices?.[0]?.message?.content
+      ?? j.choices?.[0]?.text
+      ?? '';
+    if (!text) throw new Error('没有取到回复内容，试试打开流式输出。');
+    onFirst && onFirst();
+    bubble.textContent = text;
+    chatEl.scrollTop = chatEl.scrollHeight;
+    return text;
+  }
+
+  // 服务端可能忽略 stream 参数，直接回一整段 JSON，这里兜一下
+  const ctype = (res.headers.get('content-type') || '').toLowerCase();
+  if (ctype.includes('application/json')){
+    const j = await res.json().catch(() => null);
+    const text = j?.choices?.[0]?.message?.content || j?.choices?.[0]?.text || '';
+    if (!text) throw new Error('这个服务没有返回流式数据，试试关掉流式输出。');
+    onFirst && onFirst();
+    bubble.textContent = text;
+    return text;
+  }
+
   if (!res.body) throw new Error('这个浏览器不支持流式读取');
 
   const reader = res.body.getReader();
@@ -1104,9 +1202,14 @@ async function ask(text){
   msgs.push({ role: 'user', content: text });
 
   const bubble = addMsg('bot', '');
+  // 首字到达前先给个反馈，避免看起来像卡住
+  const thinking = document.createElement('span');
+  thinking.className = 'thinking';
+  thinking.textContent = '· · ·';
+  bubble.appendChild(thinking);
   sendBtn.disabled = true;
   chatInput.disabled = true;
-  $('genMsg').textContent = '生成中…';
+  $('genMsg').textContent = streamEnabled() ? '生成中…' : '生成中（非流式，等整段完成）…';
 
   let full = '';
   const t0 = performance.now();
@@ -1115,20 +1218,27 @@ async function ask(text){
 
   try{
     if (engine){
-      const stream = await engine.chat.completions.create({
+      const useStream = streamEnabled();
+      const ret = await engine.chat.completions.create({
         messages: msgs,
         temperature: parseFloat($('temp').value || '0.8'),
         max_tokens: parseInt($('maxTok').value || '512', 10),
-        stream: true,
+        stream: useStream,
       });
-      for await (const chunk of stream){
-        const delta = chunk.choices?.[0]?.delta?.content || '';
-        if (delta){
-          onFirst();
-          full += delta;
-          bubble.textContent = full;
-          chatEl.scrollTop = chatEl.scrollHeight;
+      if (useStream){
+        for await (const chunk of ret){
+          const delta = chunk.choices?.[0]?.delta?.content || '';
+          if (delta){
+            onFirst();
+            full += delta;
+            bubble.textContent = full;
+            chatEl.scrollTop = chatEl.scrollHeight;
+          }
         }
+      } else {
+        full = ret.choices?.[0]?.message?.content || '';
+        onFirst();
+        bubble.textContent = full || '［没有取到内容］';
       }
     } else {
       full = await askApi(msgs, bubble, onFirst);
@@ -1159,39 +1269,6 @@ $('resetChat').addEventListener('click', () => {
   chatEl.innerHTML = '<div class="msg sys">对话已清空，提示词还在。</div>';
 });
 
-/* ============================================================
-   8.5 装成应用（PWA / Edge·Chrome 安装）
-   ============================================================ */
-let installPrompt = null;
-
-// Chromium 系浏览器（Edge、Chrome）会抛这个事件，先接住再决定是否显示按钮
-window.addEventListener('beforeinstallprompt', (e) => {
-  e.preventDefault();
-  installPrompt = e;
-  $('installBtn').style.display = '';
-});
-
-window.addEventListener('appinstalled', () => {
-  installPrompt = null;
-  $('installBtn').style.display = 'none';
-  addMsg('sys', '已安装。可以从桌面图标直接打开，用起来和普通应用一样。');
-});
-
-$('installBtn').addEventListener('click', async () => {
-  if (!installPrompt){
-    // 已经装过了，或者浏览器没给机会弹窗
-    addMsg('sys', '这个浏览器没有提供安装入口。Edge 在地址栏右侧有个「安装此站点为应用」的图标，也可以从 ⋯ 菜单里找「应用 → 将此站点安装为应用」。');
-    return;
-  }
-  installPrompt.prompt();
-  const { outcome } = await installPrompt.userChoice;
-  if (outcome === 'accepted'){
-    $('installBtn').style.display = 'none';
-    addMsg('sys', '正在安装…装好后桌面会出现「夜の小箱」图标。');
-  }
-  installPrompt = null;
-});
-
 // 注册 service worker：满足可安装条件，同时让离线也能打开
 if ('serviceWorker' in navigator){
   window.addEventListener('load', () => {
@@ -1213,16 +1290,6 @@ if ('serviceWorker' in navigator){
         setTimeout(() => card.classList.remove('focus-flash'), 2200);
       }
     }, 300);
-  }
-  // iOS Safari 没有 beforeinstallprompt，给个手动提示入口
-  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
-  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
-  if (isIOS && !standalone){
-    $('installBtn').style.display = '';
-    $('installBtn').textContent = '添加到主屏';
-    $('installBtn').addEventListener('click', () => {
-      addMsg('sys', '在 Safari 里点底部的「分享」按钮，往下找「添加到主屏幕」。');
-    }, { once: true });
   }
 }
 
