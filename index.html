@@ -5,6 +5,17 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>夜の小箱 · Local Kōbō</title>
 <link rel="stylesheet" href="app.css">
+
+<!-- 可安装为应用（PWA） -->
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#0b0d12">
+<meta name="application-name" content="夜の小箱">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="夜の小箱">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="icon" href="icons/icon-192.png" sizes="192x192" type="image/png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 </head>
 <body>
 
@@ -20,6 +31,7 @@
     <div class="pill" id="modelPill">
       <span class="dot"></span><span id="pillText">未加载</span>
     </div>
+    <button id="installBtn" style="display:none;padding:6px 11px;font-size:12px">装成应用</button>
   </div>
 
   <!-- 呼吸 + 倒计时 -->
@@ -33,14 +45,38 @@
     </div>
 
     <div class="card">
-      <h2>倒计时</h2>
+      <h2>倒计时 <span class="mini" id="timerLabel"></span></h2>
       <div class="timer-big" id="timerDisplay">00:00</div>
       <div class="row" style="justify-content:center;gap:6px;margin-bottom:10px">
         <button data-min="5" style="padding:6px 11px;font-size:12px">5</button>
         <button data-min="10" style="padding:6px 11px;font-size:12px">10</button>
         <button data-min="20" style="padding:6px 11px;font-size:12px">20</button>
         <button data-min="45" style="padding:6px 11px;font-size:12px">45</button>
+        <button id="timerCustomToggle" style="padding:6px 11px;font-size:12px">自定义</button>
       </div>
+
+      <!-- 自定义时长 -->
+      <div id="timerCustomBox" style="display:none;margin-bottom:10px">
+        <div class="row" style="justify-content:center;gap:6px;margin-bottom:8px">
+          <label class="hint">时 <input type="number" id="tHour" min="0" max="23" step="1" value="0" style="width:52px;text-align:center"></label>
+          <label class="hint">分 <input type="number" id="tMin" min="0" max="59" step="1" value="25" style="width:52px;text-align:center"></label>
+          <label class="hint">秒 <input type="number" id="tSec" min="0" max="59" step="1" value="0" style="width:52px;text-align:center"></label>
+        </div>
+        <div class="row" style="justify-content:center;gap:6px;margin-bottom:8px">
+          <button data-set="300" style="padding:5px 9px;font-size:11px">5分</button>
+          <button data-set="1500" style="padding:5px 9px;font-size:11px">25分</button>
+          <button data-set="2700" style="padding:5px 9px;font-size:11px">45分</button>
+          <button data-set="5400" style="padding:5px 9px;font-size:11px">90分</button>
+        </div>
+        <div class="row" style="justify-content:center">
+          <button class="primary" id="timerApply" style="padding:7px 16px;font-size:12px">设定</button>
+          <button id="timerSavePreset" style="padding:7px 12px;font-size:12px">存为常用</button>
+        </div>
+        <div class="hint" id="timerMsg" style="text-align:center;margin-top:6px"></div>
+      </div>
+
+      <div class="row" style="justify-content:center;margin-bottom:8px;gap:6px" id="timerPresetRow"></div>
+
       <div class="row" style="justify-content:center">
         <button class="primary" id="timerToggle">开始</button>
         <button id="timerReset">归零</button>

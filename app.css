@@ -267,3 +267,13 @@ footer{
   text-align:center;color:var(--faint);font-size:11.5px;
   margin-top:26px;line-height:2;
 }
+
+/* 从应用快捷方式进入时高亮对应卡片 */
+.card.focus-flash{
+  border-color:#3d5090;
+  box-shadow:0 0 0 1px rgba(122,162,247,.35), 0 0 28px rgba(122,162,247,.22);
+  transition:box-shadow .5s ease, border-color .5s ease;
+}
+@media (prefers-reduced-motion:reduce){
+  .card.focus-flash{transition:none}
+}

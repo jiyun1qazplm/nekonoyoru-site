@@ -155,20 +155,134 @@ $('hissOn').addEventListener('change', (e) => {
    ============================================================ */
 const timerDisplay = $('timerDisplay');
 const timerToggle = $('timerToggle');
-let remain = 0, timerId = null, running = false;
+let remain = 0, timerId = null, running = false, timerEnd = 0;
+let timerTotal = 0;   // 本轮总时长（秒），0 表示还没设定
+
+const TIMER_PRESET_KEY = 'night-box-timer-presets-v1';
+
+function fmtDur(sec){
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  return h ? h + ':' + pad(m) + ':' + pad(s) : pad(m) + ':' + pad(s);
+}
 
 function renderTimer(){
-  timerDisplay.textContent = pad(Math.floor(remain / 60)) + ':' + pad(remain % 60);
+  timerDisplay.textContent = fmtDur(Math.max(0, remain));
   timerDisplay.classList.toggle('low', remain > 0 && remain <= 30);
+  // 用总时长做进度条，锁屏时也能看出还剩多少
+  const pct = timerTotal > 0 ? Math.round((1 - remain / timerTotal) * 100) : 0;
+  $('timerLabel').textContent = timerTotal > 0 ? fmtDur(timerTotal) + ' · ' + pct + '%' : '';
+  // 浏览器标签页也显示剩余时间
+  if (running) document.title = fmtDur(remain) + ' · 夜の小箱';
+  else document.title = '夜の小箱 · Local Kōbō';
+}
+
+function stopTimer(toStart){
+  clearInterval(timerId); timerId = null; running = false;
+  timerToggle.textContent = toStart ? '开始' : '继续';
+}
+
+function setDuration(sec){
+  clearInterval(timerId); timerId = null; running = false;
+  timerToggle.textContent = '开始';
+  timerTotal = sec;
+  remain = sec;
+  renderTimer();
 }
 
 document.querySelectorAll('[data-min]').forEach(b => {
   b.addEventListener('click', () => {
-    clearInterval(timerId); running = false;
-    timerToggle.textContent = '开始';
-    remain = parseInt(b.dataset.min, 10) * 60;
-    renderTimer();
+    setDuration(parseInt(b.dataset.min, 10) * 60);
+    $('timerMsg').textContent = '';
   });
+});
+
+document.querySelectorAll('[data-set]').forEach(b => {
+  b.addEventListener('click', () => {
+    const sec = parseInt(b.dataset.set, 10);
+    $('tHour').value = Math.floor(sec / 3600);
+    $('tMin').value  = Math.floor(sec % 3600 / 60);
+    $('tSec').value  = sec % 60;
+    $('timerMsg').textContent = '';
+  });
+});
+
+/* --- 自定义时长 --- */
+$('timerCustomToggle').addEventListener('click', () => {
+  const box = $('timerCustomBox');
+  const open = box.style.display === 'none';
+  box.style.display = open ? '' : 'none';
+  if (open){
+    // 打开时用当前剩余时间回填，方便微调
+    const base = remain > 0 ? remain : 25 * 60;
+    $('tHour').value = Math.floor(base / 3600);
+    $('tMin').value  = Math.floor(base % 3600 / 60);
+    $('tSec').value  = base % 60;
+  }
+});
+
+// 返回 { sec, warn }；warn 非空表示用户填了超出范围的值，已按上限处理
+function readCustomDuration(){
+  const parse = (id) => {
+    const n = parseInt($(id).value, 10);
+    return Number.isFinite(n) ? n : 0;
+  };
+  const raw = [parse('tHour'), parse('tMin'), parse('tSec')];
+  const h = Math.min(23, Math.max(0, raw[0]));
+  const m = Math.min(59, Math.max(0, raw[1]));
+  const sec = Math.min(59, Math.max(0, raw[2]));
+  // 把修正后的值写回输入框，避免显示 99 却按 23 计算
+  $('tHour').value = h; $('tMin').value = m; $('tSec').value = sec;
+  const warn = (raw[0] !== h || raw[1] !== m || raw[2] !== sec)
+    ? '填的值超出范围，已按上限处理（时 0–23，分/秒 0–59）。' : '';
+  return { sec: h * 3600 + m * 60 + sec, warn };
+}
+
+$('timerApply').addEventListener('click', () => {
+  const { sec, warn } = readCustomDuration();
+  const msg = $('timerMsg');
+  if (sec <= 0){ msg.innerHTML = '<span class="err">时长要大于 0。</span>'; return; }
+  setDuration(sec);
+  msg.innerHTML = '<span class="ok">✓ 已设为 ' + fmtDur(sec) + '</span>'
+    + (warn ? '<br><span class="hint">' + warn + '</span>' : '');
+});
+
+/* --- 自定义常用时长（存本地） --- */
+function loadPresets(){
+  const p = LS.get(TIMER_PRESET_KEY, []);
+  return Array.isArray(p) ? p.filter(s => Number.isFinite(s) && s > 0) : [];
+}
+
+function renderPresets(){
+  const row = $('timerPresetRow');
+  const list = loadPresets();
+  // 只显示用户自己存的，和上面固定按钮区分开
+  row.innerHTML = list.map((sec, i) =>
+    '<button data-preset-idx="' + i + '" style="padding:5px 9px;font-size:11px">'
+    + fmtDur(sec) + '</button>').join('') +
+    (list.length ? '<button data-preset-del="1" style="padding:5px 9px;font-size:11px;opacity:.6">×</button>' : '');
+  document.querySelectorAll('[data-preset-idx]').forEach(b => {
+    b.addEventListener('click', () => setDuration(list[parseInt(b.dataset.presetIdx, 10)]));
+  });
+  const del = row.querySelector('[data-preset-del]');
+  if (del) del.addEventListener('click', () => {
+    if (!confirm('清空所有自定义时长？')) return;
+    LS.set(TIMER_PRESET_KEY, []);
+    renderPresets();
+  });
+}
+
+$('timerSavePreset').addEventListener('click', () => {
+  const { sec, warn } = readCustomDuration();
+  const msg = $('timerMsg');
+  if (sec <= 0){ msg.innerHTML = '<span class="err">时长要大于 0。</span>'; return; }
+  const list = loadPresets();
+  if (list.includes(sec)){ msg.innerHTML = '<span class="hint">这个时长已经存过了。</span>'; return; }
+  list.push(sec);
+  list.sort((a, b) => a - b);
+  LS.set(TIMER_PRESET_KEY, list.slice(0, 8));
+  renderPresets();
+  msg.innerHTML = '<span class="ok">✓ 已存为常用：' + fmtDur(sec) + '</span>'
+    + (warn ? '<br><span class="hint">' + warn + '</span>' : '');
 });
 
 function chime(){
@@ -187,34 +301,62 @@ function chime(){
   }catch(e){}
 }
 
+function finishTimer(){
+  clearInterval(timerId); timerId = null; running = false;
+  timerToggle.textContent = '开始';
+  remain = 0;
+  renderTimer();
+  chime();
+  // 装成应用 / 后台运行时也尽量提醒一下
+  if (document.hidden && 'Notification' in window && Notification.permission === 'granted'){
+    try{ new Notification('时间到了', { body: '夜の小箱 · 倒计时结束', silent: true }); }catch(e){}
+  }
+  if (navigator.vibrate) try{ navigator.vibrate([120, 80, 120]); }catch(e){}
+}
+
+function tickTimer(){
+  // 用结束时间戳计算，切后台 / 锁屏回来也不会走慢
+  const leftMs = timerEnd - Date.now();
+  // 向上取整：还剩 0.4 秒时显示 1，真正到点才归零
+  remain = Math.max(0, Math.ceil(leftMs / 1000));
+  if (leftMs <= 0){ finishTimer(); return; }
+  renderTimer();
+}
+
 timerToggle.addEventListener('click', () => {
   if (remain <= 0) return;
   running = !running;
   if (running){
+    // 请求通知权限（用户点开始说明确实要提醒），拒绝了也不影响计时
+    if ('Notification' in window && Notification.permission === 'default'){
+      Notification.requestPermission().catch(() => {});
+    }
     timerToggle.textContent = '暂停';
-    timerId = setInterval(() => {
-      remain--;
-      renderTimer();
-      if (remain <= 0){
-        clearInterval(timerId); running = false;
-        timerToggle.textContent = '开始';
-        timerDisplay.textContent = '00:00';
-        timerDisplay.classList.remove('low');
-        chime();
-      }
-    }, 1000);
-  } else {
+    timerEnd = Date.now() + remain * 1000;
     clearInterval(timerId);
-    timerToggle.textContent = '继续';
+    timerId = setInterval(tickTimer, 250);
+  } else {
+    // 暂停：按毫秒精确记住剩余时间，继续时不丢不多
+    const leftMs = Math.max(0, timerEnd - Date.now());
+    stopTimer(false);
+    remain = Math.ceil(leftMs / 1000);
+    renderTimer();
   }
 });
 
+// 从后台切回来立刻校正一次，不等下一个 tick
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && running) tickTimer();
+});
+
 $('timerReset').addEventListener('click', () => {
-  clearInterval(timerId); running = false; remain = 0;
+  clearInterval(timerId); timerId = null; running = false; remain = 0; timerTotal = 0;
   timerToggle.textContent = '开始';
+  $('timerMsg').textContent = '';
   renderTimer();
 });
 
+renderPresets();
 renderTimer();
 
 /* ============================================================
@@ -1016,6 +1158,73 @@ $('resetChat').addEventListener('click', () => {
   history = [];
   chatEl.innerHTML = '<div class="msg sys">对话已清空，提示词还在。</div>';
 });
+
+/* ============================================================
+   8.5 装成应用（PWA / Edge·Chrome 安装）
+   ============================================================ */
+let installPrompt = null;
+
+// Chromium 系浏览器（Edge、Chrome）会抛这个事件，先接住再决定是否显示按钮
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  installPrompt = e;
+  $('installBtn').style.display = '';
+});
+
+window.addEventListener('appinstalled', () => {
+  installPrompt = null;
+  $('installBtn').style.display = 'none';
+  addMsg('sys', '已安装。可以从桌面图标直接打开，用起来和普通应用一样。');
+});
+
+$('installBtn').addEventListener('click', async () => {
+  if (!installPrompt){
+    // 已经装过了，或者浏览器没给机会弹窗
+    addMsg('sys', '这个浏览器没有提供安装入口。Edge 在地址栏右侧有个「安装此站点为应用」的图标，也可以从 ⋯ 菜单里找「应用 → 将此站点安装为应用」。');
+    return;
+  }
+  installPrompt.prompt();
+  const { outcome } = await installPrompt.userChoice;
+  if (outcome === 'accepted'){
+    $('installBtn').style.display = 'none';
+    addMsg('sys', '正在安装…装好后桌面会出现「夜の小箱」图标。');
+  }
+  installPrompt = null;
+});
+
+// 注册 service worker：满足可安装条件，同时让离线也能打开
+if ('serviceWorker' in navigator){
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js').catch(() => { /* 本地 file:// 打开时会失败，忽略 */ });
+  });
+}
+
+// 从桌面快捷方式进来（?focus=timer / ?focus=breath）直接滚到对应卡片
+{
+  const focus = new URLSearchParams(location.search).get('focus');
+  if (focus){
+    const target = focus === 'timer' ? timerDisplay : $('orb');
+    const card = target.closest('.card');
+    setTimeout(() => {
+      target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      // 从桌面快捷方式进来时，让对应卡片闪一下，明确「这次是来用这个的」
+      if (card){
+        card.classList.add('focus-flash');
+        setTimeout(() => card.classList.remove('focus-flash'), 2200);
+      }
+    }, 300);
+  }
+  // iOS Safari 没有 beforeinstallprompt，给个手动提示入口
+  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
+  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  if (isIOS && !standalone){
+    $('installBtn').style.display = '';
+    $('installBtn').textContent = '添加到主屏';
+    $('installBtn').addEventListener('click', () => {
+      addMsg('sys', '在 Safari 里点底部的「分享」按钮，往下找「添加到主屏幕」。');
+    }, { once: true });
+  }
+}
 
 /* ============================================================
    9. 启动
