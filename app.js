@@ -1174,21 +1174,95 @@ $('connectBtn').addEventListener('click', () => {
 });
 
 /* --- WebLLM 运行时（多 CDN 兜底） --- */
+/* ------------------------------------------------------------
+   本地模型的下载通道
+   - 运行时代码随站点自托管（vendor/），不依赖被墙的 CDN
+   - 模型权重走 hf-mirror.com（国内镜像，实测浏览器可直连）
+   - wasm 推理库走 GitHub 代理，失败再退回原始地址
+   ------------------------------------------------------------ */
+const MIRROR_KEY = 'lk-mirror';
+const MIRROR_MODES = {
+  auto:  { label: '自动（推荐）' },
+  cn:    { label: '国内镜像' },
+  direct:{ label: '直连（海外）' },
+};
+
+let mirrorMode = LS.get(MIRROR_KEY, 'auto');
+if (!MIRROR_MODES[mirrorMode]) mirrorMode = 'auto';
+
+const HF_ORIGIN = 'https://huggingface.co/';
+const HF_MIRROR = 'https://hf-mirror.com/';
+const RAW_PREFIX = 'https://raw.githubusercontent.com/';
+const GH_PROXY = 'https://gh-proxy.com/';
+
+function toMirrorModelUrl(url, mode){
+  if (mode === 'direct') return url;
+  return url.replace(HF_ORIGIN, HF_MIRROR);
+}
+
+function toMirrorLibUrl(url, mode){
+  if (mode === 'direct') return url;
+  // 国内镜像：raw.githubusercontent 通常不可达，走代理
+  return url.replace(RAW_PREFIX, GH_PROXY + RAW_PREFIX);
+}
+
+// 按当前通道生成 appConfig，把预置模型地址整体换掉
+function buildAppConfig(webllm){
+  const base = webllm.prebuiltAppConfig;
+  const mode = mirrorMode;
+  const list = (base.model_list || []).map(m => {
+    const id = m.model_id || (m.model || '').split('/').pop();
+    return {
+      ...m,
+      model: /^https?:\/\//.test(m.model || '')
+        ? toMirrorModelUrl(m.model, mode)
+        : toMirrorModelUrl(HF_ORIGIN + 'mlc-ai/' + id, mode),
+      model_lib: toMirrorLibUrl(m.model_lib, mode),
+    };
+  });
+  return { ...base, model_list: list };
+}
+
 async function importWebLLM(){
-  const urls = [
+  // 优先本地自托管副本：只要站点能打开，运行时就能拿到
+  const candidates = [
+    './vendor/web-llm/index.js',
     'https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/lib/index.js',
-    'https://esm.sh/@mlc-ai/web-llm@0.2.89',
     'https://unpkg.com/@mlc-ai/web-llm@0.2.89/lib/index.js',
+    'https://esm.sh/@mlc-ai/web-llm@0.2.89',
   ];
   let last;
-  for (const u of urls){
+  for (const u of candidates){
     try{
-      $('loadMsg').innerHTML = '<span class="hint">取运行时：' + esc(u.split('/')[2]) + '…</span>';
-      return await import(/* @vite-ignore */ u);
+      const where = u.startsWith('./') ? '本站' : u.split('/')[2];
+      $('loadMsg').innerHTML = '<span class="hint">取运行时：' + esc(where) + '…</span>';
+      const mod = await import(/* @vite-ignore */ u);
+      if (mod && mod.CreateMLCEngine) return mod;
+      last = new Error('模块缺少 CreateMLCEngine');
     }catch(e){ last = e; }
   }
   throw new Error('WebLLM 运行时取不到：' + (last?.message || '未知'));
 }
+
+/* --- 下载通道切换 --- */
+function renderMirrorUI(){
+  document.querySelectorAll('[data-mirror]').forEach(b =>
+    b.classList.toggle('active', b.dataset.mirror === mirrorMode));
+  const map = {
+    auto:   '权重走国内镜像 hf-mirror.com，wasm 走 GitHub 代理；运行时代码用本站自带的，不依赖外网 CDN。',
+    cn:     '强制走国内镜像：权重 hf-mirror.com，wasm 走 GitHub 代理。',
+    direct: '直连原始地址：HuggingFace + GitHub。在海外或已开代理时用这个。',
+  };
+  $('mirrorHint').textContent = map[mirrorMode] || '';
+}
+document.querySelectorAll('[data-mirror]').forEach(b => {
+  b.addEventListener('click', () => {
+    mirrorMode = b.dataset.mirror;
+    LS.set(MIRROR_KEY, mirrorMode);
+    renderMirrorUI();
+  });
+});
+renderMirrorUI();
 
 /* --- 引擎状态 --- */
 let engine = null;
@@ -1236,7 +1310,15 @@ loadBtn.addEventListener('click', async () => {
     const webllm = await importWebLLM();
     loadMsg.innerHTML = '<span class="hint">准备加载 <b>' + esc(selectedModel) + '</b>…</span>';
 
+    const appConfig = buildAppConfig(webllm);
+    const cfgItem = appConfig.model_list.find(m => m.model_id === selectedModel);
+    if (cfgItem){
+      $('loadMsg').innerHTML = '<span class="hint">通道：' + esc(MIRROR_MODES[mirrorMode].label)
+        + ' · 权重来源 <code>' + esc(new URL(cfgItem.model).host) + '</code></span>';
+    }
+
     engine = await webllm.CreateMLCEngine(selectedModel, {
+      appConfig,
       initProgressCallback: (r) => {
         const pct = Math.round((r.progress || 0) * 100);
         barFill.style.width = Math.max(2, pct) + '%';
@@ -1261,8 +1343,8 @@ loadBtn.addEventListener('click', async () => {
       hint = '缓冲区上限不足。这台设备给不出来，换个更小的模型，或者直接用 API 连接。';
     } else if (/memory|OOM|alloc|out of/i.test(msg)){
       hint = '显存不够。';
-    } else if (/fetch|network|Failed to load|CORS/i.test(msg)){
-      hint = '权重下载失败。试试开 VPN —— HuggingFace 在国内经常被断。';
+    } else if (/fetch|network|Failed to load|CORS|AbortError|integrity/i.test(msg)){
+      hint = '权重下载失败。换个下载通道再试：模型抽屉里的「下载通道 / 不勾选直连」。';
     }
     loadMsg.innerHTML = '<span class="err">加载失败：' + esc(msg) + '</span><br><span class="hint">' + hint + '</span>';
   }finally{
