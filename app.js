@@ -698,11 +698,7 @@ let currentPreset = LS.get('lk-preset', 'default');
    只有点「自定义」才展开输入框。 */
 function showCustomBox(show){
   $('customPromptBox').style.display = show ? '' : 'none';
-  if (show){
-    // 展开时回到该预设的原始文本，方便从零改
-    sysEl.value = PRESETS[currentPreset]?.text ?? sysEl.value;
-    setTimeout(() => sysEl.focus(), 60);
-  }
+  if (show) setTimeout(() => sysEl.focus(), 60);
 }
 
 function syncPresetUI(){
@@ -711,30 +707,30 @@ function syncPresetUI(){
   });
   const p = PRESETS[currentPreset];
   $('presetNow').textContent = p
-    ? '当前：' + p.label + '（点「自定义」可编辑内容）'
+    ? '当前：' + p.label
     : (sysEl.value.trim() ? '当前：自定义内容' : '当前：没有提示词');
+  // 自定义模式下给个提示：清空就是没有提示词
+  if (currentPreset === 'custom'){
+    $('sysSaved').textContent = sysEl.value.trim() ? '' : '留空 = 不使用提示词';
+  }
 }
 
 function applyPreset(key){
   if (key === 'custom'){
-    showCustomBox(true);
-    // 已经是自定义就保持；否则把当前预设文本带进输入框
+    // 从预设切到自定义：给一个空白编辑区，
+    // 不把预设正文倒进输入框，避免内容被直接展示出来
     if (currentPreset !== 'custom'){
-      sysEl.value = PRESETS[currentPreset]?.text ?? sysEl.value;
-      currentPreset = 'custom';
-      persistPrompt();
+      sysEl.value = '';
     }
+    currentPreset = 'custom';
+    persistPrompt();
+    showCustomBox(true);
     syncPresetUI();
     return;
   }
   showCustomBox(false);
-  if (key === 'clear'){
-    sysEl.value = '';
-    currentPreset = 'default';
-  } else {
-    sysEl.value = PRESETS[key].text;
-    currentPreset = key;
-  }
+  sysEl.value = PRESETS[key].text;
+  currentPreset = key;
   persistPrompt();
   syncPresetUI();
 }
