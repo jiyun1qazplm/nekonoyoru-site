@@ -36,11 +36,18 @@
   <!-- 呼吸 + 倒计时 -->
   <div class="grid g2">
     <div class="card">
-      <h2>呼吸 · 4-7-8 <span class="mini" id="breathCount">0 轮</span></h2>
+      <h2>呼吸 <span class="mini" id="breathCount">0 轮</span></h2>
+      <div class="row" id="breathModes" style="justify-content:center;gap:6px;margin-bottom:10px;flex-wrap:wrap">
+        <button data-breath="478" class="preset-btn">4-7-8</button>
+        <button data-breath="box" class="preset-btn">箱式 4-4-4-4</button>
+        <button data-breath="simple" class="preset-btn">自然 4-6</button>
+        <button data-breath="calm" class="preset-btn">深缓 6-2-8</button>
+      </div>
       <div class="orb-wrap">
         <div class="orb" id="orb">准备</div>
         <button class="primary" id="breathBtn">开始</button>
       </div>
+      <div class="hint" id="breathHint" style="text-align:center;margin-top:8px"></div>
     </div>
 
     <div class="card">
@@ -85,23 +92,41 @@
 
   <!-- 白噪音 -->
   <div class="card">
-    <h2>白噪音 <span class="mini">雨 + 空气</span></h2>
+    <h2>白噪音 <span class="mini" id="noiseOnLabel"></span></h2>
     <div class="slider-row" style="margin-bottom:12px">
       <label>音量</label>
       <input type="range" id="vol" min="0" max="100" value="35">
       <span class="hint" id="volLabel" style="min-width:22px;text-align:right">35</span>
     </div>
-    <div class="row" style="gap:18px">
+    <div class="row" style="gap:14px;margin-bottom:10px">
       <label class="check"><input type="checkbox" id="rainOn" checked> 雨声</label>
       <label class="check"><input type="checkbox" id="hissOn" checked> 空气声</label>
+      <label class="check"><input type="checkbox" id="windOn"> 风声</label>
+      <label class="check"><input type="checkbox" id="waveOn"> 海浪</label>
+      <label class="check"><input type="checkbox" id="fireOn"> 炉火</label>
+    </div>
+    <div class="row" style="justify-content:space-between">
+      <div class="row" style="gap:6px;flex-wrap:wrap">
+        <span class="hint">定时停止</span>
+        <button data-noise-min="0" class="preset-btn">不限</button>
+        <button data-noise-min="15" class="preset-btn">15分</button>
+        <button data-noise-min="30" class="preset-btn">30分</button>
+        <button data-noise-min="60" class="preset-btn">60分</button>
+      </div>
       <button id="noiseBtn">播放</button>
     </div>
+    <div class="hint" id="noiseTimer" style="text-align:right;margin-top:6px"></div>
   </div>
 
   <!-- 对话 -->
   <div class="card">
     <h2>
-      对话
+      <span class="h2-left">
+        对话
+        <button id="openSessions" class="h2-btn" title="切换会话">
+          会话 <span id="sessCount" class="sess-count"></span>
+        </button>
+      </span>
       <span class="mini" id="genMsg"></span>
     </h2>
     <div class="chat-shell">
@@ -223,6 +248,28 @@
   </div>
 </div>
 
+<!-- ============ 会话抽屉 ============ -->
+<div class="overlay" id="sessionSheet">
+  <div class="sheet">
+    <div class="sheet-head">
+      <h3>会话</h3>
+      <button class="close-x" data-close="sessionSheet">×</button>
+    </div>
+
+    <div class="row" style="margin-bottom:12px">
+      <button class="primary" id="newSessionBtn" style="flex:1">新会话</button>
+      <button id="clearAllSessions" style="padding:9px 13px;font-size:12px">全删</button>
+    </div>
+
+    <div id="sessionList"></div>
+
+    <div class="hint" style="margin-top:12px;line-height:1.7">
+      每个会话的对话各自独立保存，关掉浏览器也还在。<br>
+      会话只存在这台设备上，不会上传。
+    </div>
+  </div>
+</div>
+
 <!-- ============ 提示词抽屉 ============ -->
 <div class="overlay" id="promptSheet">
   <div class="sheet">
@@ -231,16 +278,20 @@
       <button class="close-x" data-close="promptSheet">×</button>
     </div>
 
-    <textarea id="sysPrompt" style="width:100%;min-height:150px;resize:vertical;line-height:1.7"></textarea>
-
-    <div class="row" style="margin-top:10px">
-      <button data-preset="default">默认陪伴</button>
-      <button data-preset="terse">简洁回答</button>
-      <button data-preset="trans">翻译/润色</button>
-      <button data-preset="note">陪着写笔记</button>
-      <button data-preset="clear">清空</button>
-      <span class="hint" id="sysSaved"></span>
+    <!-- 自定义提示词输入框：只有点「自定义」才出现 -->
+    <div id="customPromptBox" style="display:none">
+      <textarea id="sysPrompt" placeholder="写下你想要的提示词…" style="width:100%;min-height:130px;resize:vertical;line-height:1.7"></textarea>
+      <div class="hint" id="sysSaved" style="margin-bottom:6px"></div>
     </div>
+
+    <div class="row preset-row">
+      <button data-preset="default" class="preset-btn">默认陪伴</button>
+      <button data-preset="terse" class="preset-btn">简洁回答</button>
+      <button data-preset="trans" class="preset-btn">翻译/润色</button>
+      <button data-preset="note" class="preset-btn">陪着写笔记</button>
+      <button data-preset="custom" class="preset-btn">自定义</button>
+    </div>
+    <div class="hint" id="presetNow" style="margin-top:8px"></div>
 
     <details open>
       <summary>生成参数</summary>

@@ -30,14 +30,54 @@ const breathBtn = $('breathBtn');
 const breathCount = $('breathCount');
 let breathing = false, breathTimer = null, rounds = 0, phase = 0;
 
-const PHASES = [
-  { label: '吸气', dur: 4.0, inflate: true  },
-  { label: '屏住', dur: 7.0, inflate: true  },
-  { label: '呼气', dur: 8.0, inflate: false },
-];
+// 多种呼吸节奏，每种是一串阶段（吸气/屏息/呼气/停顿）
+const BREATH_MODES = {
+  '478': {
+    label: '4-7-8',
+    hint: '吸 4 秒 · 屏 7 秒 · 呼 8 秒，适合睡前放松',
+    phases: [
+      { label: '吸气', dur: 4, inflate: true },
+      { label: '屏住', dur: 7, inflate: true },
+      { label: '呼气', dur: 8, inflate: false },
+    ],
+  },
+  box: {
+    label: '箱式 4-4-4-4',
+    hint: '吸 4 · 屏 4 · 呼 4 · 停 4，节奏均匀，帮专注',
+    phases: [
+      { label: '吸气', dur: 4, inflate: true },
+      { label: '屏住', dur: 4, inflate: true },
+      { label: '呼气', dur: 4, inflate: false },
+      { label: '停顿', dur: 4, inflate: false },
+    ],
+  },
+  simple: {
+    label: '自然 4-6',
+    hint: '吸 4 秒 · 呼 6 秒，不屏息，最容易上手',
+    phases: [
+      { label: '吸气', dur: 4, inflate: true },
+      { label: '呼气', dur: 6, inflate: false },
+    ],
+  },
+  calm: {
+    label: '深缓 6-2-8',
+    hint: '吸 6 · 屏 2 · 呼 8，呼气拉长，心率降得最快',
+    phases: [
+      { label: '吸气', dur: 6, inflate: true },
+      { label: '屏住', dur: 2, inflate: true },
+      { label: '呼气', dur: 8, inflate: false },
+    ],
+  },
+};
+
+let breathMode = LS.get('lk-breath-mode', '478');
+if (!BREATH_MODES[breathMode]) breathMode = '478';
+
+function currentPhases(){ return BREATH_MODES[breathMode].phases; }
 
 function runPhase(){
-  const p = PHASES[phase % 3];
+  const phases = currentPhases();
+  const p = phases[phase % phases.length];
   // 让 transition 的时长与实际阶段时长一致
   orb.style.transitionDuration = p.dur + 's, ' + p.dur + 's';
   orb.textContent = p.label;
@@ -45,13 +85,34 @@ function runPhase(){
 
   breathTimer = setTimeout(() => {
     phase++;
-    if (phase % 3 === 0){
+    if (phase % phases.length === 0){
       rounds++;
       breathCount.textContent = rounds + ' 轮';
     }
     if (breathing) runPhase();
   }, p.dur * 1000);
 }
+
+function setBreathMode(mode){
+  if (!BREATH_MODES[mode]) return;
+  breathMode = mode;
+  LS.set('lk-breath-mode', mode);
+  clearTimeout(breathTimer);
+  breathing = false;
+  rounds = 0; phase = 0;
+  breathCount.textContent = '0 轮';
+  breathBtn.textContent = '开始';
+  orb.classList.remove('in');
+  orb.style.transitionDuration = '0.4s, 0.4s';
+  orb.textContent = '准备';
+  document.querySelectorAll('[data-breath]').forEach(b =>
+    b.classList.toggle('active', b.dataset.breath === mode));
+  $('breathHint').textContent = BREATH_MODES[mode].hint;
+}
+
+document.querySelectorAll('[data-breath]').forEach(b => {
+  b.addEventListener('click', () => setBreathMode(b.dataset.breath));
+});
 
 breathBtn.addEventListener('click', () => {
   breathing = !breathing;
@@ -66,12 +127,17 @@ breathBtn.addEventListener('click', () => {
   }
 });
 
+// 启动时应用上次选的节奏（并高亮按钮）
+setBreathMode(breathMode);
+
 /* ============================================================
    2. 白噪音（WebAudio 实时合成）
    ============================================================ */
 let audioCtx = null, masterGain = null;
-let rainGain = null, hissGain = null;
+let rainGain = null, hissGain = null, windGain = null, waveGain = null, fireGain = null;
 let noisePlaying = false;
+let noiseStopTimer = null, noiseStopAt = 0, noiseStopMin = 0;
+let windLfo = null, waveLfo = null;
 
 function makeNoise(ctx, seconds, brown){
   const len = Math.floor(ctx.sampleRate * seconds);
@@ -120,6 +186,82 @@ function buildNoise(){
   hissGain.gain.value = $('hissOn').checked ? 0.12 : 0;
   hissSrc.connect(hissFilter).connect(hissGain).connect(masterGain);
   hissSrc.start();
+
+  // 风声：窄带噪音 + 缓慢起伏的带通频率
+  const windSrc = audioCtx.createBufferSource();
+  windSrc.buffer = makeNoise(audioCtx, 6, true);
+  windSrc.loop = true;
+  const windFilter = audioCtx.createBiquadFilter();
+  windFilter.type = 'bandpass';
+  windFilter.frequency.value = 480;
+  windFilter.Q.value = 1.1;
+  windGain = audioCtx.createGain();
+  windGain.gain.value = $('windOn').checked ? 0.09 : 0;
+  windSrc.connect(windFilter).connect(windGain).connect(masterGain);
+  windSrc.start();
+  // 让风的“呼啸”有强弱变化
+  windLfo = audioCtx.createOscillator();
+  const windDepth = audioCtx.createGain();
+  windLfo.frequency.value = 0.07;
+  windDepth.gain.value = 220;
+  windLfo.connect(windDepth).connect(windFilter.frequency);
+  windLfo.start();
+
+  // 海浪：低频起伏的褐噪音
+  const waveSrc = audioCtx.createBufferSource();
+  waveSrc.buffer = makeNoise(audioCtx, 6, true);
+  waveSrc.loop = true;
+  const waveFilter = audioCtx.createBiquadFilter();
+  waveFilter.type = 'lowpass';
+  waveFilter.frequency.value = 420;
+  waveGain = audioCtx.createGain();
+  waveGain.gain.value = $('waveOn').checked ? 0.16 : 0;
+  waveSrc.connect(waveFilter).connect(waveGain).connect(masterGain);
+  waveSrc.start();
+  // 8 秒一个潮汐周期
+  waveLfo = audioCtx.createOscillator();
+  const waveDepth = audioCtx.createGain();
+  waveLfo.frequency.value = 0.125;
+  waveDepth.gain.value = 0.09;
+  waveLfo.connect(waveDepth).connect(waveGain.gain);
+  waveLfo.start();
+
+  // 炉火：褐噪音 + 偶发爆裂声
+  const fireSrc = audioCtx.createBufferSource();
+  fireSrc.buffer = makeNoise(audioCtx, 5, true);
+  fireSrc.loop = true;
+  const fireFilter = audioCtx.createBiquadFilter();
+  fireFilter.type = 'lowpass';
+  fireFilter.frequency.value = 1100;
+  fireGain = audioCtx.createGain();
+  fireGain.gain.value = $('fireOn').checked ? 0.1 : 0;
+  fireSrc.connect(fireFilter).connect(fireGain).connect(masterGain);
+  fireSrc.start();
+  scheduleCrackle();
+}
+
+// 炉火的噼啪声：不定时插入短促脉冲
+function scheduleCrackle(){
+  if (!audioCtx || !fireGain) return;
+  const next = 400 + Math.random() * 1800;
+  setTimeout(() => {
+    if (!audioCtx) return;
+    if ($('fireOn').checked && noisePlaying){
+      try{
+        const t = audioCtx.currentTime;
+        const o = audioCtx.createOscillator();
+        const g = audioCtx.createGain();
+        o.type = 'triangle';
+        o.frequency.value = 380 + Math.random() * 900;
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.exponentialRampToValueAtTime(0.03 + Math.random() * 0.04, t + 0.004);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.05);
+        o.connect(g).connect(fireGain);
+        o.start(t); o.stop(t + 0.07);
+      }catch(e){}
+    }
+    scheduleCrackle();
+  }, next);
 }
 
 function ensureAudio(){
@@ -128,13 +270,71 @@ function ensureAudio(){
   return audioCtx;
 }
 
+function updateNoiseLabel(){
+  const on = ['rainOn', 'hissOn', 'windOn', 'waveOn', 'fireOn']
+    .filter(id => $(id) && $(id).checked).length;
+  $('noiseOnLabel').textContent = on ? on + ' 轨' : '全关';
+}
+
 $('noiseBtn').addEventListener('click', (e) => {
   const ctx = ensureAudio();
   noisePlaying = !noisePlaying;
   const target = noisePlaying ? ($('vol').value / 100) : 0;
   masterGain.gain.setTargetAtTime(target, ctx.currentTime, 0.18);
   e.target.textContent = noisePlaying ? '暂停' : '播放';
+  if (noisePlaying) startNoiseStopTimer();
+  else clearNoiseStopTimer();
+  renderNoiseTimer();
 });
+
+/* --- 定时停止 --- */
+function clearNoiseStopTimer(){
+  clearInterval(noiseStopTimer);
+  noiseStopTimer = null;
+  noiseStopAt = 0;
+}
+
+function startNoiseStopTimer(){
+  clearNoiseStopTimer();
+  if (!noiseStopMin) return;
+  noiseStopAt = Date.now() + noiseStopMin * 60000;
+  noiseStopTimer = setInterval(() => {
+    const left = noiseStopAt - Date.now();
+    if (left <= 0){
+      clearNoiseStopTimer();
+      if (noisePlaying){
+        // 慢慢淡出，不突然断掉
+        masterGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.8);
+        noisePlaying = false;
+        $('noiseBtn').textContent = '播放';
+        setTimeout(() => { if (!noisePlaying) masterGain.gain.value = 0; }, 3000);
+      }
+      renderNoiseTimer();
+      return;
+    }
+    renderNoiseTimer(left);
+  }, 1000);
+}
+
+function renderNoiseTimer(left){
+  const el = $('noiseTimer');
+  if (!noisePlaying || !noiseStopMin){ el.textContent = ''; return; }
+  const ms = left != null ? left : (noiseStopAt - Date.now());
+  const m = Math.max(0, Math.floor(ms / 60000));
+  const sec = Math.max(0, Math.floor(ms % 60000 / 1000));
+  el.textContent = '还剩 ' + m + ':' + pad(sec) + ' 自动停止';
+}
+
+document.querySelectorAll('[data-noise-min]').forEach(b => {
+  b.addEventListener('click', () => {
+    noiseStopMin = parseInt(b.dataset.noiseMin, 10);
+    document.querySelectorAll('[data-noise-min]').forEach(x => x.classList.toggle('active', x === b));
+    if (noisePlaying) startNoiseStopTimer();
+    renderNoiseTimer();
+  });
+});
+// 默认选中「不限」
+document.querySelector('[data-noise-min="0"]').classList.add('active');
 
 $('vol').addEventListener('input', (e) => {
   $('volLabel').textContent = e.target.value;
@@ -143,12 +343,24 @@ $('vol').addEventListener('input', (e) => {
   }
 });
 
-$('rainOn').addEventListener('change', (e) => {
-  if (rainGain) rainGain.gain.value = e.target.checked ? 0.055 : 0;
+const TRACKS = {
+  rainOn: { gain: () => rainGain, level: 0.055 },
+  hissOn: { gain: () => hissGain, level: 0.12 },
+  windOn: { gain: () => windGain, level: 0.09 },
+  waveOn: { gain: () => waveGain, level: 0.16 },
+  fireOn: { gain: () => fireGain, level: 0.1 },
+};
+Object.entries(TRACKS).forEach(([id, cfg]) => {
+  const el = $(id);
+  if (!el) return;
+  el.addEventListener('change', (e) => {
+    const g = cfg.gain();
+    if (g) g.gain.setTargetAtTime(e.target.checked ? cfg.level : 0,
+                                  audioCtx ? audioCtx.currentTime : 0, 0.12);
+    updateNoiseLabel();
+  });
 });
-$('hissOn').addEventListener('change', (e) => {
-  if (hissGain) hissGain.gain.value = e.target.checked ? 0.12 : 0;
-});
+updateNoiseLabel();
 
 /* ============================================================
    3. 倒计时
@@ -482,16 +694,49 @@ const PRESETS = {
 const sysEl = $('sysPrompt');
 let currentPreset = LS.get('lk-preset', 'default');
 
+/* 提示词面板：预设按钮只切换内容，不展示文本；
+   只有点「自定义」才展开输入框。 */
+function showCustomBox(show){
+  $('customPromptBox').style.display = show ? '' : 'none';
+  if (show){
+    // 展开时回到该预设的原始文本，方便从零改
+    sysEl.value = PRESETS[currentPreset]?.text ?? sysEl.value;
+    setTimeout(() => sysEl.focus(), 60);
+  }
+}
+
+function syncPresetUI(){
+  document.querySelectorAll('[data-preset]').forEach(b => {
+    b.classList.toggle('active', b.dataset.preset === currentPreset);
+  });
+  const p = PRESETS[currentPreset];
+  $('presetNow').textContent = p
+    ? '当前：' + p.label + '（点「自定义」可编辑内容）'
+    : (sysEl.value.trim() ? '当前：自定义内容' : '当前：没有提示词');
+}
+
 function applyPreset(key){
+  if (key === 'custom'){
+    showCustomBox(true);
+    // 已经是自定义就保持；否则把当前预设文本带进输入框
+    if (currentPreset !== 'custom'){
+      sysEl.value = PRESETS[currentPreset]?.text ?? sysEl.value;
+      currentPreset = 'custom';
+      persistPrompt();
+    }
+    syncPresetUI();
+    return;
+  }
+  showCustomBox(false);
   if (key === 'clear'){
     sysEl.value = '';
-    currentPreset = 'custom';
+    currentPreset = 'default';
   } else {
     sysEl.value = PRESETS[key].text;
     currentPreset = key;
   }
   persistPrompt();
-  syncSysShort();
+  syncPresetUI();
 }
 
 function persistPrompt(){
@@ -499,19 +744,21 @@ function persistPrompt(){
   LS.set('lk-preset', currentPreset);
 }
 
+// 「提示词：默认陪伴」这行文字已按需求移除，只更新按钮高亮
 function syncSysShort(){
-  const name = PRESETS[currentPreset]?.label || (sysEl.value.trim() ? '自定义' : '空');
-  const el = $('sysShort');
-  if (el) el.textContent = '提示词：' + name;
+  syncPresetUI();
 }
 
 // 初始化
 const savedSys = LS.get('lk-sys', null);
 sysEl.value = savedSys === null ? PRESETS.default.text : savedSys;
+// 存过自定义内容就默认展开输入框
+if (currentPreset === 'custom') showCustomBox(true);
+
 sysEl.addEventListener('input', () => {
   currentPreset = 'custom';
   persistPrompt();
-  syncSysShort();
+  syncPresetUI();
   $('sysSaved').textContent = '已保存';
   clearTimeout(sysEl._t);
   sysEl._t = setTimeout(() => $('sysSaved').textContent = '', 1200);
@@ -519,6 +766,8 @@ sysEl.addEventListener('input', () => {
 document.querySelectorAll('[data-preset]').forEach(b => {
   b.addEventListener('click', () => applyPreset(b.dataset.preset));
 });
+syncPresetUI();
+
 syncSysShort();
 
 /* ============================================================
@@ -1052,6 +1301,213 @@ $('clearCache').addEventListener('click', async () => {
 /* ============================================================
    8. 对话
    ============================================================ */
+/* ------------------------------------------------------------
+   多会话存储
+   sessions = [{ id, title, updatedAt, convo:[...] }]
+   每个会话独立保存，只存在本机 localStorage
+   ------------------------------------------------------------ */
+const SESS_KEY = 'lk-sessions-v2';
+const CUR_KEY = 'lk-current-session';
+const MAX_SESSIONS = 60;
+
+let sessions = [];
+let sessionId = null;
+
+function uuid(){
+  return 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+}
+
+function loadSessions(){
+  const arr = LS.get(SESS_KEY, null);
+  if (Array.isArray(arr) && arr.length){
+    sessions = arr.filter(x => x && x.id && Array.isArray(x.convo));
+  } else {
+    sessions = [];
+  }
+  if (!sessions.length){
+    sessions = [{ id: uuid(), title: '新的对话', updatedAt: Date.now(), convo: [] }];
+  }
+  const saved = LS.get(CUR_KEY, null);
+  sessionId = sessions.some(x => x.id === saved) ? saved : sessions[0].id;
+}
+
+function currentSession(){
+  let s = sessions.find(x => x.id === sessionId);
+  if (!s){
+    s = { id: uuid(), title: '新的对话', updatedAt: Date.now(), convo: [] };
+    sessions.unshift(s);
+    sessionId = s.id;
+  }
+  return s;
+}
+
+// 用当前会话的首条用户消息做标题
+function autoTitle(conv){
+  const firstUser = conv.find(m => m.role === 'user' && m.content);
+  if (!firstUser) return '新的对话';
+  const t = firstUser.content.replace(/\s+/g, ' ').trim();
+  return t.length > 18 ? t.slice(0, 18) + '…' : (t || '新的对话');
+}
+
+function persistSessions(){
+  try{
+    LS.set(SESS_KEY, sessions);
+    LS.set(CUR_KEY, sessionId);
+    return { ok: true };
+  }catch(e){
+    return { ok: false, error: e };
+  }
+}
+
+// 把当前 convo 存回会话（含图片，可能较大，失败要能降级）
+function saveConvo(){
+  const s = currentSession();
+  if (convo.length) s.title = autoTitle(convo);
+  s.convo = convo;
+  s.updatedAt = Date.now();
+
+  const r = persistSessions();
+  if (!r.ok){
+    // 存储不够：先去掉最旧会话里的图片再试一次
+    let freed = false;
+    for (let i = sessions.length - 1; i >= 0 && !freed; i--){
+      const c = sessions[i];
+      if (c.id === sessionId) continue;
+      for (const m of c.convo){
+        if (m.images && m.images.length){ m.images = []; freed = true; break; }
+      }
+    }
+    if (!freed){
+      // 还不行就丢最旧的非当前会话
+      const idx = sessions.findIndex(x => x.id !== sessionId);
+      if (idx >= 0 && sessions.length > 1){ sessions.splice(idx, 1); freed = true; }
+    }
+    const r2 = freed ? persistSessions() : { ok: false };
+    if (!r2.ok){
+      addMsg('sys', '这台设备的本地存储满了，这次对话可能存不下来。可以删掉一些旧会话或图片。');
+      return false;
+    }
+  }
+  renderSessionCount();
+  return true;
+}
+
+function renderSessionCount(){
+  const el = $('sessCount');
+  if (el) el.textContent = sessions.length > 1 ? String(sessions.length) : '';
+}
+
+function openSession(id){
+  if (id === sessionId) { closeSheet('sessionSheet'); return; }
+  saveConvo();
+  sessionId = id;
+  LS.set(CUR_KEY, sessionId);
+  const s = currentSession();
+  convo = Array.isArray(s.convo) ? s.convo : [];
+  pendingImages = [];
+  editingIndex = -1;
+  renderPendingImages();
+  $('editBanner').style.display = 'none';
+  renderConvo();
+  renderSessionList();
+  renderSessionCount();
+  closeSheet('sessionSheet');
+}
+
+function newSession(){
+  saveConvo();
+  const s = { id: uuid(), title: '新的对话', updatedAt: Date.now(), convo: [] };
+  sessions.unshift(s);
+  if (sessions.length > MAX_SESSIONS) sessions = sessions.slice(0, MAX_SESSIONS);
+  sessionId = s.id;
+  convo = [];
+  pendingImages = [];
+  editingIndex = -1;
+  persistSessions();
+  renderConvo();
+  renderSessionList();
+  renderSessionCount();
+  closeSheet('sessionSheet');
+}
+
+function deleteSession(id){
+  if (!confirm('删掉这个会话？对话内容找不回来。')) return;
+  sessions = sessions.filter(x => x.id !== id);
+  if (!sessions.length){
+    sessions = [{ id: uuid(), title: '新的对话', updatedAt: Date.now(), convo: [] }];
+  }
+  if (id === sessionId){
+    sessionId = sessions[0].id;
+    convo = sessions[0].convo || [];
+    renderConvo();
+  }
+  persistSessions();
+  renderSessionList();
+  renderSessionCount();
+}
+
+function fmtWhen(ts){
+  const d = new Date(ts);
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  if (sameDay) return pad(d.getHours()) + ':' + pad(d.getMinutes());
+  const diff = (now - d) / 86400000;
+  if (diff < 7) return Math.floor(diff) + ' 天前';
+  return (d.getMonth() + 1) + '月' + d.getDate() + '日';
+}
+
+function renderSessionList(){
+  const box = $('sessionList');
+  if (!box) return;
+  box.innerHTML = '';
+  const sorted = [...sessions].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  sorted.forEach(s => {
+    const row = document.createElement('div');
+    row.className = 'session-row' + (s.id === sessionId ? ' sel' : '');
+
+    const main = document.createElement('div');
+    main.className = 'session-main';
+    const t = document.createElement('div');
+    t.className = 'session-title';
+    t.textContent = s.title || '新的对话';
+    const meta = document.createElement('div');
+    meta.className = 'session-meta';
+    const n = (s.convo || []).filter(m => m.role === 'user').length;
+    meta.textContent = n + ' 条提问 · ' + fmtWhen(s.updatedAt || Date.now());
+    main.appendChild(t);
+    main.appendChild(meta);
+    main.addEventListener('click', () => openSession(s.id));
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'session-del';
+    del.title = '删除';
+    del.setAttribute('aria-label', '删除会话');
+    del.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>';
+    del.addEventListener('click', (e) => { e.stopPropagation(); deleteSession(s.id); });
+
+    row.appendChild(main);
+    row.appendChild(del);
+    box.appendChild(row);
+  });
+}
+
+$('openSessions').addEventListener('click', () => {
+  renderSessionList();
+  openSheet('sessionSheet');
+});
+$('newSessionBtn').addEventListener('click', newSession);
+$('clearAllSessions').addEventListener('click', () => {
+  if (!confirm('删掉所有会话？所有对话都会清空，找不回来。')) return;
+  sessions = [{ id: uuid(), title: '新的对话', updatedAt: Date.now(), convo: [] }];
+  sessionId = sessions[0].id;
+  convo = [];
+  persistSessions();
+  renderConvo();
+  renderSessionList();
+  renderSessionCount();
+});
+
 /* 对话数据结构：单一真相源
    convo = [{ role:'user'|'assistant', content, images:[dataUrl], meta, failed }] */
 let convo = [];
@@ -1269,6 +1725,7 @@ function sendCurrent(){
   chatInput.value = '';
   syncInputHeight();
   renderConvo();
+  saveConvo();
   runGenerate();
 }
 
@@ -1553,6 +2010,7 @@ async function runGenerate(){
     chatInput.disabled = false;
     $('imgBtn').disabled = false;
     renderConvo();
+    saveConvo();
   }
 }
 
@@ -1560,6 +2018,10 @@ $('resetChat').addEventListener('click', () => {
   convo = [];
   pendingImages = [];
   editingIndex = -1;
+  // 清空后标题也回到初始
+  currentSession().title = '新的对话';
+  saveConvo();
+  renderSessionList();
   renderPendingImages();
   $('editBanner').style.display = 'none';
   $('editBanner').innerHTML = '';
@@ -1595,6 +2057,14 @@ if ('serviceWorker' in navigator){
    ============================================================ */
 (async () => {
   initGenParams();
+
+  // 恢复上次的会话
+  loadSessions();
+  convo = Array.isArray(currentSession().convo) ? currentSession().convo : [];
+  renderConvo();
+  renderSessionCount();
+  renderSessionList();
+
   const ok = await probeEnv().catch(() => false);
   fillApiForm();
   renderModelList();

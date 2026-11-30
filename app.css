@@ -356,3 +356,50 @@ footer{
   color:var(--text);border-color:#3b465c;
 }
 .chat-tools .icon-btn svg{width:17px;height:17px}
+
+/* ============ 提示词预设按钮 ============ */
+.preset-row{flex-wrap:wrap;gap:6px}
+.preset-btn{
+  padding:7px 10px;font-size:11.5px;border-radius:9px;
+  background:#1a202c;border:1px solid var(--line);color:var(--dim);
+}
+.preset-btn:hover{background:#222b3a;color:var(--text)}
+.preset-btn.active{
+  background:#243049;border-color:#3d5090;color:#dbe6ff;
+  box-shadow:inset 0 0 0 1px rgba(122,162,247,.18);
+}
+#customPromptBox{margin-bottom:12px}
+#sysSaved{font-size:10.5px;color:var(--ok);min-height:14px}
+
+/* ============ 多会话 ============ */
+.h2-left{display:inline-flex;align-items:center;gap:9px}
+.h2-btn{
+  padding:2px 8px;font-size:10.5px;font-weight:500;letter-spacing:0;
+  text-transform:none;border-radius:6px;
+  background:#1a202c;border:1px solid var(--line);color:var(--dim);
+  display:inline-flex;align-items:center;gap:4px;
+}
+.h2-btn:hover{background:#222b3a;color:var(--text);border-color:#3b465c}
+.sess-count{color:var(--accent);font-variant-numeric:tabular-nums}
+
+.session-row{
+  display:flex;align-items:center;gap:8px;
+  border:1px solid var(--line);border-radius:11px;
+  padding:10px 12px;margin-bottom:8px;background:#12161f;
+  transition:.15s;
+}
+.session-row:hover{background:#171d27;border-color:#3b465c}
+.session-row.sel{border-color:#3d5090;background:#1a2233}
+.session-main{flex:1;min-width:0;cursor:pointer}
+.session-title{
+  font-size:13px;font-weight:500;margin-bottom:3px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.session-meta{font-size:10.5px;color:var(--dim)}
+.session-del{
+  padding:5px;width:27px;height:27px;flex:none;
+  display:inline-flex;align-items:center;justify-content:center;
+  border-radius:7px;background:transparent;border:1px solid transparent;
+  color:var(--faint);
+}
+.session-del:hover{background:#2a1c22;border-color:#4a2b34;color:var(--bad)}
