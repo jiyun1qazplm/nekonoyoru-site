@@ -1224,12 +1224,13 @@ function buildAppConfig(webllm){
 }
 
 async function importWebLLM(){
-  // 优先本地自托管副本：只要站点能打开，运行时就能拿到
+  // 先试速度快的 CDN，全都不行才回退到本站自托管副本（最可靠但传输慢）
   const candidates = [
+    'https://gcore.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/lib/index.js',
+    'https://fastly.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/lib/index.js',
+    'https://unpkg.com/@mlc-ai/web-llm@0.2.89/lib/index.js',
     './vendor/web-llm/index.js',
     'https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/lib/index.js',
-    'https://unpkg.com/@mlc-ai/web-llm@0.2.89/lib/index.js',
-    'https://esm.sh/@mlc-ai/web-llm@0.2.89',
   ];
   let last;
   for (const u of candidates){
