@@ -1,7 +1,7 @@
 /* ============================================================
    夜の小箱 · Local Kōbō
    呼吸 / 白噪音 / 倒计时 / 笔记  ← 本地，零依赖
-   对话（WebLLM·WebGPU）        ← 可选，失败不影响上面
+   对话（本地 GGUF · wllama）   ← 可选，失败不影响上面
    ============================================================ */
 
 const $ = (id) => document.getElementById(id);
@@ -771,7 +771,7 @@ syncSysShort();
    ============================================================ */
 /* ------------------------------------------------------------
    1) API 模式（默认）—— 用用户自己的 key，直连服务商
-   2) 本地模型模式 —— WebLLM + WebGPU，需要设备支持
+   2) 本地模型模式 —— GGUF + wllama（WASM，跑在 CPU 上）
    ------------------------------------------------------------ */
 
 const PROVIDERS = {
@@ -816,53 +816,55 @@ const PROVIDERS = {
 };
 
 /* ------------------------------------------------------------
-   本地模型：只支持「离线导入」，不提供任何在线下载
-   用户用手选文件夹的方式把 MLC 模型文件（含 .wasm 推理库）
-   导入本机 IndexedDB，推理时直接从 IndexedDB 读 Blob。
+   本地模型：GGUF 离线导入
+   文件存进 OPFS（Origin Private File System），原本几 GB 的内容
+   不会整块进内存；加载时以 Blob 交给 wllama（llama.cpp WASM）。
    ------------------------------------------------------------ */
 const LOCAL_DB = 'yoru-local-models';
-const LOCAL_DB_VER = 1;
-const LOCAL_MODEL_ORIGIN = 'https://local-model.invalid/';
-/* WebLLM 内部用这三个 Cache Storage 作用域取文件；
-   我们在导入时就把文件写进去，运行时直接命中缓存 —— 一个请求都不发。 */
-const CACHE_SCOPE = {
-  model:  'webllm/model',
-  config: 'webllm/config',
-  wasm:   'webllm/wasm',
-};
+const LOCAL_DB_VER = 2;
+const GGUF_MAGIC = [0x47, 0x47, 0x55, 0x46];   // "GGUF"
+const SHARD_RE = /-(\d{5})-of-(\d{5})\.gguf$/i;
 
-let localModels = [];   // [{ id, name, totalSize, fileCount, hasLib, libName, addedAt, paths }]
-/* 本次会话导入的文件引用（只是引用，不复制内容）。
-   拦截发往虚拟域名的请求：缓存没命中时用它兜底，保证一个请求都不出网。 */
-let localBlobs = new Map();
+let localModels = [];   // [{ id, name, size, shards:[{name,size}], addedAt, ctx }]
+let localEngine = null; // wllama 实例（懒加载）
 
-function modelBaseUrl(id){
-  // WebLLM 会把 model 规范化成 <url>/resolve/main/，这里保持一致
-  return LOCAL_MODEL_ORIGIN + encodeURIComponent(id) + '/resolve/main/';
-}
-
-const rawFetch = window.fetch.bind(window);
-window.fetch = function(input, init){
-  const url = typeof input === 'string' ? input : (input && input.url) || '';
-  if (url.startsWith(LOCAL_MODEL_ORIGIN)){
-    const blob = localBlobs.get(url);
-    if (blob){
-      return Promise.resolve(new Response(blob, {
-        status: 200,
-        headers: { 'Content-Type': mediaType(url), 'Content-Length': String(blob.size) },
-      }));
-    }
+/* --- OPFS 读写 --- */
+async function opfsRoot(){
+  if (!navigator.storage || !navigator.storage.getDirectory){
+    throw new Error('这个浏览器不支持 OPFS，无法把模型存到本机');
   }
-  return rawFetch(input, init);
-};
-
-function cacheScopeOf(path){
-  const name = path.split('/').pop().toLowerCase();
-  if (name === 'mlc-chat-config.json' || /\.weights\.manifest$/.test(name)) return CACHE_SCOPE.config;
-  if (/\.wasm$/.test(name)) return CACHE_SCOPE.wasm;
-  return CACHE_SCOPE.model;
+  return navigator.storage.getDirectory();
 }
 
+async function opfsDir(create){
+  const root = await opfsRoot();
+  return root.getDirectoryHandle('gguf-models', { create: !!create });
+}
+
+async function writeOpfsFile(modelId, fileName, file){
+  const dir = await opfsDir(true);
+  const mdir = await dir.getDirectoryHandle(modelId, { create: true });
+  const fh = await mdir.getFileHandle(fileName, { create: true });
+  const w = await fh.createWritable();
+  await w.write(file);
+  await w.close();
+}
+
+async function readOpfsFile(modelId, fileName){
+  const dir = await opfsDir(false);
+  const mdir = await dir.getDirectoryHandle(modelId);
+  const fh = await mdir.getFileHandle(fileName);
+  return fh.getFile();
+}
+
+async function deleteOpfsModel(modelId){
+  try{
+    const dir = await opfsDir(false);
+    await dir.removeEntry(modelId, { recursive: true });
+  }catch(_){ /* 已经不在了 */ }
+}
+
+/* --- 元数据 --- */
 let localDbPromise = null;
 function openLocalDB(){
   if (localDbPromise) return localDbPromise;
@@ -897,96 +899,115 @@ async function loadLocalModels(){
 
 async function deleteLocalModel(id){
   const meta = localModels.find(m => m.id === id);
-  const paths = (meta && meta.paths) || [];
-  const opened = {};
-  for (const p of paths){
-    const scope = cacheScopeOf(p);
-    opened[scope] = opened[scope] || await caches.open(scope);
-    await opened[scope].delete(modelBaseUrl(id) + p);
-  }
+  if (meta) await deleteOpfsModel(meta.id);
   await idbOp('models', 'readwrite', s => s.delete(id));
   await loadLocalModels();
 }
 
-/* 把用户选中的文件写进 Cache Storage（离线可用，不联网、不重复占空间） */
-async function importLocalModel(fileList, onProgress){
-  const list = Array.from(fileList || []);
-  if (!list.length) throw new Error('没有选中任何文件');
+/* --- 校验是真的 GGUF --- */
+async function looksLikeGguf(file){
+  if (file.size < 16) return false;
+  const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+  return GGUF_MAGIC.every((b, i) => head[i] === b);
+}
 
-  const withRel = list.filter(f => f.webkitRelativePath);
-  const base = withRel.length ? withRel[0].webkitRelativePath.split('/')[0] : '';
-  const entries = list.map(f => {
-    let p = f.webkitRelativePath || f.name;
-    if (base && p.startsWith(base + '/')) p = p.slice(base.length + 1);
-    return { path: p.replace(/^\/+/, ''), blob: f, name: f.name };
+/* 按上下文长度给出合理默认值（小上下文省内存） */
+function pickCtxSize(bytes){
+  const gb = bytes / 1073741824;
+  if (gb > 3) return 2048;
+  if (gb > 1.2) return 4096;
+  return 4096;
+}
+
+/* --- 导入 GGUF（支持多选分片） --- */
+async function importGguf(fileList, onProgress){
+  const files = Array.from(fileList || []).filter(f => /\.gguf$/i.test(f.name));
+  if (!files.length) throw new Error('请选择 .gguf 文件');
+
+  // 分片按序号排序，第一个分片决定模型名
+  const sorted = files.slice().sort((a, b) => {
+    const ma = SHARD_RE.exec(a.name), mb = SHARD_RE.exec(b.name);
+    if (ma && mb) return Number(ma[1]) - Number(mb[1]);
+    return a.name.localeCompare(b.name);
   });
 
-  if (!entries.some(e => e.path === 'mlc-chat-config.json')){
-    throw new Error('文件夹里找不到 mlc-chat-config.json，不像 MLC 模型目录');
-  }
+  const first = sorted[0];
+  if (!(await looksLikeGguf(first))) throw new Error('「' + first.name + '」不是 GGUF 文件（文件头不对）');
 
-  const libEntry = entries.find(e => /\.wasm$/i.test(e.path));
-  // 有目录名就用目录名；直接多选文件时给个可读的名字
-  const rawName = base || ('本地模型-' + new Date().toISOString().slice(5, 16).replace(/[T:]/g, ''));
-  const id = (rawName.replace(/[^\w.\-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80)) || 'local-model';
-  const name = rawName;
+  const shard = SHARD_RE.exec(first.name);
+  const modelName = first.name.replace(/\.gguf$/i, '')
+    .replace(/-(\d{5})-of-(\d{5})$/i, '')
+    .replace(/-Q[0-9A-Z_]+$/i, m => m);       // 保留量化标识，便于区分
+  const id = modelName.replace(/[^\w.\-]+/g, '-').slice(0, 80) || 'gguf-model';
 
+  // 同名的先清掉，避免残留旧分片
   if (localModels.some(m => m.id === id)) await deleteLocalModel(id);
 
-  const opened = {};
-  const paths = [];
+  const shards = [];
   let total = 0;
-  for (let i = 0; i < entries.length; i++){
-    const e = entries[i];
-    const scope = cacheScopeOf(e.path);
-    opened[scope] = opened[scope] || await caches.open(scope);
-    const url = modelBaseUrl(id) + e.path;
-    localBlobs.set(url, e.blob);
-    try{
-      await opened[scope].put(new Request(url), new Response(e.blob, {
-        status: 200,
-        headers: { 'Content-Type': mediaType(e.path), 'Content-Length': String(e.blob.size) },
-      }));
-    }catch(err){
-      if (/quota|quotaexceeded/i.test(String(err && err.name) + String(err && err.message))){
-        throw new Error('本机存储空间不够了（已写入 ' + fmtSize(total) + '）。先删掉别的模型再试。');
-      }
-      throw err;
-    }
-    paths.push(e.path);
-    total += e.blob.size;
-    if (onProgress) onProgress(i + 1, entries.length, e.name);
+  for (let i = 0; i < sorted.length; i++){
+    const f = sorted[i];
+    if (!(await looksLikeGguf(f))) throw new Error('「' + f.name + '」不是 GGUF 文件');
+    await writeOpfsFile(id, f.name, f);
+    shards.push({ name: f.name, size: f.size });
+    total += f.size;
+    if (onProgress) onProgress(i + 1, sorted.length, f.name);
+  }
+
+  if (shard && Number(shard[1]) !== 1){
+    throw new Error('请把全部分片都选上（从 …-00001-of 开始）');
+  }
+  if (shard && shards.length !== Number(shard[2])){
+    throw new Error('分片数量不对：这个模型应该有 ' + Number(shard[2]) + ' 个，你只选了 ' + shards.length + ' 个');
   }
 
   const meta = {
     id,
-    name,
-    totalSize: total,
-    fileCount: paths.length,
-    hasLib: !!libEntry,
-    libName: libEntry ? libEntry.path.split('/').pop() : '',
+    name: modelName,
+    size: total,
+    shards,
+    ctx: pickCtxSize(total),
     addedAt: Date.now(),
-    paths,
   };
   await idbOp('models', 'readwrite', s => { s.put(meta); return null; });
   await loadLocalModels();
   return meta;
 }
 
-/* 确认模型文件真的在缓存里，缺什么直接说清楚 */
-async function verifyLocalModel(id){
+/* 取出模型文件（分片按序拼成 Blob 数组） */
+async function readLocalModelBlob(id){
   const meta = localModels.find(m => m.id === id);
-  if (!meta) throw new Error('还没导入这个模型');
-  if (!meta.hasLib) throw new Error('缺少 .wasm 推理库');
-  const missing = [];
-  for (const p of (meta.paths || [])){
-    const scope = cacheScopeOf(p);
-    const c = await caches.open(scope);
-    const hit = await c.match(new Request(modelBaseUrl(id) + p));
-    if (!hit) missing.push(p);
+  if (!meta) throw new Error('这个模型不在了，重新导入一次');
+  const blobs = [];
+  for (const s of (meta.shards || [])){
+    try{
+      blobs.push(await readOpfsFile(meta.id, s.name));
+    }catch(e){
+      throw new Error('本机存储里找不到 ' + s.name + '，重新导入一次');
+    }
   }
-  if (missing.length) throw new Error('本地缓存里缺文件：' + missing.slice(0, 3).join('、') + '（重新导入一次）');
-  return meta;
+  if (!blobs.length) throw new Error('模型文件是空的');
+  return blobs.length === 1 ? blobs[0] : blobs;
+}
+
+/* --- wllama 引擎（懒加载，只用站点自带的副本） --- */
+let wllamaPromise = null;
+function getWllama(){
+  if (wllamaPromise) return wllamaPromise;
+  wllamaPromise = (async () => {
+    const mod = await import(/* @vite-ignore */ './vendor/wllama/index.js');
+    if (!mod || !mod.Wllama) throw new Error('自带的推理引擎不可用');
+    const base = new URL('./vendor/wllama/', location.href).href;
+    localEngine = new mod.Wllama(
+      { default: base + 'wllama.wasm' },
+      { suppressNativeLog: true }
+    );
+    // 老浏览器缺少 JSPI / relaxed-SIMD 时，wllama 会退回兼容版 wasm。
+    // 默认指向 CDN，这里改成站点自带的那份，保证换环境也能离线。
+    localEngine.setCompat({ wasm: base + 'wllama-compat.wasm' });
+    return localEngine;
+  })().catch(e => { wllamaPromise = null; throw e; });
+  return wllamaPromise;
 }
 
 let selectedModel = LS.get('lk-model', 'api');
@@ -1000,33 +1021,27 @@ let apiCfg = LS.get('lk-api', {
   key: '',
 });
 
-/* --- 环境探测 --- */
-async function probeEnv(){
+/* --- 运行时能力探测（wllama / GGUF 用 CPU，不依赖 WebGPU） --- */
+let runtimeInfo = null;
+
+function probeRuntime(){
   const box = $('envBox');
-  if (!navigator.gpu){
-    box.innerHTML = '<span class="err">✗ 这个浏览器没有 WebGPU，本地模型跑不了。</span><br>'
-      + '<span class="hint">呼吸、白噪音、倒计时、笔记仍然全部可用。</span>';
-    return false;
-  }
-  let ad;
-  try{ ad = await navigator.gpu.requestAdapter(); }catch(e){ ad = null; }
-  if (!ad){
-    box.innerHTML = '<span class="err">✗ 拿不到 GPU 适配器。</span>';
-    return false;
-  }
-  const info = ad.info || {};
-  gpuLimits = {
-    buf: ad.limits.maxStorageBufferBindingSize,
-    maxBuf: ad.limits.maxBufferSize,
-    f16: ad.features.has('shader-f16'),
-    vendor: (info.vendor || '?') + ' / ' + (info.architecture || info.description || '?'),
-  };
+  if (!box) return;
+  const hasWasm = typeof WebAssembly === 'object';
+  const simd = (() => {
+    try{ return WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11])); }
+    catch(_){ return false; }
+  })();
+  const cores = navigator.hardwareConcurrency || 1;
+  const mem = navigator.deviceMemory || null;
+  const isMobile = /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
+  runtimeInfo = { hasWasm, simd, cores, mem, isMobile };
   box.innerHTML = [
-    '<span class="ok">✓ WebGPU 可用</span>',
-    '适配器 <code>' + esc(gpuLimits.vendor) + '</code> · shader-f16 <code>' + (gpuLimits.f16 ? '支持' : '不支持') + '</code>',
-    'storage buffer 上限 <code>' + (gpuLimits.buf / 1048576).toFixed(0) + ' MB</code>',
+    '<span class="ok">✓ 可以在本机运行 GGUF 模型</span>',
+    'WASM <code>' + (hasWasm ? '可用' : '不可用') + '</code> · SIMD <code>' + (simd ? '支持' : '部分') + '</code>',
+    'CPU 线程 <code>' + cores + '</code>' + (mem ? ' · 内存约 <code>' + mem + ' GB</code>' : ''),
+    '<span class="hint">模型在你的设备上跑，对话不出浏览器。</span>',
   ].join('<br>');
-  return true;
 }
 
 /* --- 渲染模型列表 --- */
@@ -1053,13 +1068,12 @@ function renderModelList(){
 
   const rows = localModels.map(m => {
     const sel = m.id === selectedModel;
-    const flag = m.hasLib
-      ? '<span class="flag ok">✓ 已导入 · ' + fmtSize(m.totalSize) + ' · ' + m.fileCount + ' 个文件</span>'
-      : '<span class="flag warn">⚠ 缺 .wasm 推理库，加载不了</span>';
+    const parts = (m.shards || []).length;
+    const flag = '<span class="flag ok">✓ 已导入 · ' + fmtSize(m.size) + (parts > 1 ? ' · ' + parts + ' 个分片' : '') + '</span>';
     return `
       <div class="model-row ${sel ? 'sel' : ''}" data-model="${esc(m.id)}">
         <div class="name">${esc(m.name)}<button class="del-model" data-del="${esc(m.id)}" title="移除">×</button></div>
-        <div class="desc">本地导入 · 不进网络</div>
+        <div class="desc">GGUF · 本机运行 · 不进网络</div>
         ${flag}
       </div>`;
   }).join('');
@@ -1073,7 +1087,7 @@ function renderModelList(){
     return `
       <div class="model-row ${sel ? 'sel' : ''}" data-model="local">
         <div class="name">离线模型（本地导入）</div>
-        <div class="desc">自己准备 MLC 模型文件，导入后完全离线运行</div>
+        <div class="desc">导入 .gguf 文件，在本机 CPU 上离线运行</div>
         ${flag}
       </div>`;
   })();
@@ -1086,7 +1100,7 @@ function renderModelList(){
       LS.set('lk-model', selectedModel);
       renderModelList();
       syncSheetForMode();
-      if (selectedModel !== 'api') probeEnv();
+      if (selectedModel !== 'api') probeRuntime();
     });
   });
 
@@ -1113,13 +1127,13 @@ function renderModelList(){
   });
 }
 
-/* --- 导入：选文件夹 / 补 .wasm --- */
+/* --- 导入 GGUF --- */
 async function doImport(fileList, input){
   const msg = $('importMsg');
   try{
     msg.innerHTML = '<span class="hint">正在导入…</span>';
-    const meta = await importLocalModel(fileList, (i, n, name) => {
-      msg.innerHTML = '<span class="hint">' + i + ' / ' + n + ' · ' + esc(name) + '</span>';
+    const meta = await importGguf(fileList, (i, n, name) => {
+      msg.innerHTML = '<span class="hint">写入 ' + i + ' / ' + n + ' · ' + esc(name) + '</span>';
     });
     selectedModel = meta.id;
     LS.set('lk-model', meta.id);
@@ -1127,8 +1141,8 @@ async function doImport(fileList, input){
     renderModelList();
     syncSheetForMode();
     msg.innerHTML = '<span class="ok">✓ 已导入「' + esc(meta.name) + '」</span>'
-      + (meta.hasLib ? '' : '<br><span class="err">还没带 .wasm 推理库</span><span class="hint"> —— 用下面那个按钮补上</span>');
-    probeEnv();
+      + '<span class="hint"> · ' + fmtSize(meta.size) + '</span>';
+    probeRuntime();
   }catch(e){
     msg.innerHTML = '<span class="err">导入失败：' + esc(String(e?.message || e)) + '</span>';
   }finally{
@@ -1136,40 +1150,8 @@ async function doImport(fileList, input){
   }
 }
 
-$('importFolderBtn').addEventListener('click', () => $('importFolder').click());
-$('importFolder').addEventListener('change', (e) => doImport(e.target.files, e.target));
-
-$('importLibBtn').addEventListener('click', () => $('importLib').click());
-$('importLib').addEventListener('change', async (e) => {
-  const f = e.target.files && e.target.files[0];
-  const msg = $('importMsg');
-  try{
-    if (!f) return;
-    if (!/\.wasm$/i.test(f.name)) throw new Error('请选 .wasm 文件');
-    const target = localModels.find(m => m.id === selectedModel) || localModels[0];
-    if (!target) throw new Error('先导入模型文件夹，再补 .wasm');
-    const scope = await caches.open(CACHE_SCOPE.wasm);
-    const libUrl = modelBaseUrl(target.id) + f.name;
-    localBlobs.set(libUrl, f);
-    await scope.put(new Request(libUrl), new Response(f, {
-      status: 200,
-      headers: { 'Content-Type': 'application/wasm', 'Content-Length': String(f.size) },
-    }));
-    target.hasLib = true;
-    target.libName = f.name;
-    if (!(target.paths || []).includes(f.name)) target.paths = (target.paths || []).concat(f.name);
-    target.totalSize = (target.totalSize || 0) + f.size;
-    target.fileCount = (target.fileCount || 0) + 1;
-    await idbOp('models', 'readwrite', s => { s.put(target); return null; });
-    await loadLocalModels();
-    renderModelList();
-    msg.innerHTML = '<span class="ok">✓ 推理库已补上 · ' + esc(f.name) + '</span>';
-  }catch(err){
-    msg.innerHTML = '<span class="err">失败：' + esc(String(err?.message || err)) + '</span>';
-  }finally{
-    e.target.value = '';
-  }
-});
+$('importFolderBtn').addEventListener('click', () => $('importFile').click());
+$('importFile').addEventListener('change', (e) => doImport(e.target.files, e.target));
 
 /* --- 根据当前模式切换抽屉里的控件 --- */
 function syncSheetForMode(){
@@ -1190,16 +1172,17 @@ function syncSheetForMode(){
   if (info){
     if (picked){
       info.style.display = '';
+      const shards = (picked.shards || []);
       info.innerHTML = [
         '<div style="font-weight:500;margin-bottom:4px">' + esc(picked.name) + '</div>',
-        '<div class="hint">' + fmtSize(picked.totalSize) + ' · ' + picked.fileCount + ' 个文件 · '
-          + (picked.hasLib ? '推理库 ' + esc(picked.libName) : '<span class="err">缺少 .wasm 推理库</span>') + '</div>',
+        '<div class="hint">GGUF · ' + fmtSize(picked.size)
+          + (shards.length > 1 ? ' · ' + shards.length + ' 个分片' : '') + '</div>',
       ].join('');
       $('renameModelBtn').style.display = '';
       $('removeModelBtn').style.display = '';
     } else {
       info.style.display = localModels.length ? 'none' : '';
-      info.innerHTML = '<div class="hint">还没有导入任何模型。点下面的「导入模型文件夹」开始。</div>';
+      info.innerHTML = '<div class="hint">还没有导入任何模型。点下面的「导入 GGUF 文件」开始。</div>';
       $('renameModelBtn').style.display = 'none';
       $('removeModelBtn').style.display = 'none';
     }
@@ -1446,24 +1429,6 @@ $('connectBtn').addEventListener('click', () => {
   closeSheet('modelSheet');
 });
 
-/* --- WebLLM 运行时（只用站点自带的副本，不访问任何 CDN） --- */
-async function importWebLLM(){
-  const mod = await import(/* @vite-ignore */ './vendor/web-llm/index.js');
-  if (!mod || !mod.CreateMLCEngine) throw new Error('自带的 WebLLM 运行时不可用（缺少 CreateMLCEngine）');
-  return mod;
-}
-
-/* ------------------------------------------------------------
-   WebLLM 取文件时会先查 Cache Storage，命中就不再发请求。
-   导入时文件已经写进它用的那几个作用域，所以推理全程离线。
-   ------------------------------------------------------------ */
-function mediaType(path){
-  if (/\.json$/i.test(path)) return 'application/json';
-  if (/\.wasm$/i.test(path)) return 'application/wasm';
-  if (/\.txt$/i.test(path)) return 'text/plain;charset=utf-8';
-  return 'application/octet-stream';
-}
-
 /* --- 引擎状态 --- */
 let engine = null;
 let loading = false;
@@ -1493,23 +1458,11 @@ function setReady(on){
 
 loadBtn.addEventListener('click', async () => {
   if (loading) return;
-  const ok = await probeEnv();
-  renderModelList();
-  if (!ok){
-    loadMsg.innerHTML = '<span class="err">环境不支持 WebGPU，无法加载本地模型。</span><br>'
-      + '<span class="hint">改用上面那个「API 连接」就行。</span>';
-    return;
-  }
-
+  const msg = $('loadMsg');
   const meta = localModels.find(m => m.id === selectedModel);
+  renderModelList();
   if (!meta){
-    loadMsg.innerHTML = '<span class="err">先导入一个本地模型：上面点「导入模型文件夹」。</span>';
-    return;
-  }
-  if (!meta.hasLib){
-    loadMsg.innerHTML = '<span class="err">这个模型缺少 .wasm 推理库。</span><br>'
-      + '<span class="hint">导入时请把对应的 webgpu .wasm 一起放进文件夹，' 
-      + '或者用下面的「补一个 .wasm 推理库」单独导入。</span>';
+    msg.innerHTML = '<span class="err">先在列表里选一个已导入的 GGUF 模型。</span>';
     return;
   }
 
@@ -1519,54 +1472,46 @@ loadBtn.addEventListener('click', async () => {
   barFill.style.width = '0%';
 
   try{
-    loadMsg.innerHTML = '<span class="hint">检查本地文件 <b>' + esc(meta.name) + '</b>…</span>';
-    await verifyLocalModel(meta.id);
-    const webllm = await importWebLLM();
+    msg.innerHTML = '<span class="hint">正在读取 <b>' + esc(meta.name) + '</b>（' + fmtSize(meta.totalSize) + '）…</span>';
+    barFill.style.width = '10%';
 
-    const base = modelBaseUrl(meta.id);
-    const appConfig = {
-      model_list: [{
-        model_id: meta.id,
-        model: base,
-        model_lib: base + meta.libName,
-        vram_required_MB: meta.vramMB || 2048,
-        low_resource_required: false,
-        overrides: {},
-      }],
-    };
+    const blob = await readLocalModelBlob(meta.id);
+    barFill.style.width = '35%';
+    msg.innerHTML = '<span class="hint">启动推理引擎（首次会编译 WASM，稍等）…</span>';
 
-    loadMsg.innerHTML = '<span class="hint">本地文件就绪 · 来源 <code>本机存储</code>（不走网络）</span>';
+    const w = await getWllama();
+    engine = w;
+    barFill.style.width = '55%';
 
-    engine = await webllm.CreateMLCEngine(meta.id, {
-      appConfig,
-      initProgressCallback: (r) => {
-        const pct = Math.round((r.progress || 0) * 100);
-        barFill.style.width = Math.max(2, pct) + '%';
-        loadMsg.innerHTML = '<span class="hint">' + esc(r.text || '加载中…') + '</span>';
-      },
-      logLevel: 'WARN',
+    await w.loadModel([blob], {
+      n_ctx: pickCtxSize(meta.totalSize),
+      n_threads: Math.max(1, Math.min(6, Math.floor((navigator.hardwareConcurrency || 2) / 2))),
+      n_gpu_layers: 0,          // 走 CPU；GGUF 的 WebGPU 后端在移动端不稳
     });
 
     barFill.style.width = '100%';
+    const h = w.getModelMetadata().hparams;
     setPill('on', meta.name);
-    loadMsg.innerHTML = '<span class="ok">✓ 已加载</span> <span class="hint">完全离线，对话不出本机。</span>';
+    msg.innerHTML = '<span class="ok">✓ 已加载</span> <span class="hint">上下文 ' + h.nCtxTrain
+      + ' · 词表 ' + h.nVocab + ' · 完全离线</span>';
     setReady(true);
-    addMsg('sys', '本地模型「' + meta.name + '」起来了。');
+    addMsg('sys', '本地 GGUF 模型「' + meta.name + '」已就绪。');
     closeSheet('modelSheet');
   }catch(e){
     console.error(e);
+    engine = null;
     setPill(null, '未加载');
     barFill.style.width = '0%';
-    const msg = String(e?.message || e);
-    let hint = '检查一下导入的文件夹是不是完整的 MLC 模型目录。';
-    if (/buffer|StorageBuffer|binding size|limit/i.test(msg)){
-      hint = '缓冲区上限不足。这台设备给不出来，换个更小的模型，或者直接用 API 连接。';
-    } else if (/memory|OOM|alloc|out of/i.test(msg)){
-      hint = '显存不够。';
-    } else if (/缺少文件|Cannot fetch|not found|Failed to load/i.test(msg)){
-      hint = '导入的文件不全，重新导入时请包含 mlc-chat-config.json、tokenizer、权重和 .wasm。';
+    const m = String(e?.message || e);
+    let hint = '确认这个文件是完整的 GGUF（不是分片的一部分，也没损坏）。';
+    if (/magic|not a GGUF|invalid/i.test(m)){
+      hint = '文件头不是 GGUF —— 可能下的是别的东西，或者还没下完。';
+    } else if (/memory|OOM|alloc|out of|Aborted/i.test(m)){
+      hint = '内存不够。换更小更省的量化（比如 Q4_K_M 或 Q4_0）。';
+    } else if (/Failed to fetch|lost|worker/i.test(m)){
+      hint = '推理引擎没起来，刷新页面再试一次。';
     }
-    loadMsg.innerHTML = '<span class="err">加载失败：' + esc(msg) + '</span><br><span class="hint">' + hint + '</span>';
+    msg.innerHTML = '<span class="err">加载失败：' + esc(m) + '</span><br><span class="hint">' + hint + '</span>';
   }finally{
     loading = false;
     loadBtn.disabled = false;
@@ -2051,7 +1996,7 @@ function sendCurrent(){
 
 /* ------------------------------------------------------------
    两条通路：
-   - engine 存在        → WebLLM，本地推理
+   - engine 存在        → wllama，本地推理
    - apiReady 为真      → 走服务商 API，流式 SSE
    ------------------------------------------------------------ */
 // 是否使用流式输出（默认开启，用户可在「生成参数」里关掉）
@@ -2293,7 +2238,8 @@ async function runGenerate(){
   try{
     if (engine){
       const useStream = streamEnabled();
-      const ret = await engine.chat.completions.create({
+      // wllama 走 OAI 兼容接口：createChatCompletion 返回 OpenAI 格式的分片
+      const ret = await engine.createChatCompletion({
         messages: msgs,
         temperature: parseFloat($('temp').value || '0.8'),
         max_tokens: parseInt($('maxTok').value || '1000', 10),
@@ -2385,7 +2331,8 @@ if ('serviceWorker' in navigator){
   renderSessionCount();
   renderSessionList();
 
-  const ok = await probeEnv().catch(() => false);
+  // wllama 用 CPU / WASM 跑 GGUF，不需要 WebGPU；这里只探测能力供界面显示
+  probeRuntime();
   fillApiForm();
   // 恢复本地已导入的模型清单；上次选中的模型若已被删掉，退回 API 模式
   await loadLocalModels().catch(() => {});

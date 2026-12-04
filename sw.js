@@ -1,9 +1,9 @@
 /* 夜の小箱 · Service Worker
    - 站点文件走「网络优先、失败回退缓存」：始终拿最新版本，离线也能打开
    - 绝不缓存任何 API 请求，AI Key 与对话内容都不会被写进缓存
-   - 本地导入模型写在 webllm/* 作用域里，由页面自己管理，这里不碰
+   - 本地 GGUF 模型存在 OPFS 里，由页面自己管理，这里不碰
 */
-const CACHE = 'yoru-kobako-v2';
+const CACHE = 'yoru-kobako-v3';
 const SHELL = [
   './',
   './index.html',
