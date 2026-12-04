@@ -226,14 +226,14 @@
 
     <!-- 本地模型模式：只支持离线导入，不联网下载 -->
     <div id="localBox" style="display:none">
-      <div class="hint" style="margin-bottom:8px;line-height:1.7">
-        本地模型需要你自己准备文件（MLC 格式）。选一个模型文件夹导入，
-        文件会存进这台设备的浏览器存储，之后加载和对话都不走网络。
-      </div>
+      <!-- 当前选中模型的信息 + 编辑操作 -->
+      <div id="localInfo" style="border-top:1px solid var(--line);padding-top:14px;margin-bottom:10px"></div>
 
-      <div class="row" style="gap:8px;margin-bottom:10px;flex-wrap:wrap">
+      <div class="row" style="gap:8px;margin-bottom:12px;flex-wrap:wrap">
         <button id="importFolderBtn" class="preset-btn">导入模型文件夹</button>
-        <button id="importLibBtn" class="preset-btn">补一个 .wasm 推理库</button>
+        <button id="importLibBtn" class="preset-btn">补 .wasm 推理库</button>
+        <button id="renameModelBtn" class="preset-btn" style="display:none">重命名</button>
+        <button id="removeModelBtn" class="preset-btn" style="display:none">移除</button>
       </div>
 
       <div class="hint" id="importMsg" style="margin-bottom:12px;line-height:1.7;word-break:break-all"></div>
@@ -244,31 +244,29 @@
 
       <div class="bar"><i id="barFill"></i></div>
       <div class="hint" id="loadMsg" style="margin-bottom:12px">
-        选中一个已导入的模型，然后点下面的「加载本地模型」。
+        选一个已导入的模型，然后点下面的「加载本地模型」。
       </div>
+
+      <details>
+        <summary>导入要求</summary>
+        <div class="hint" style="margin-top:8px;line-height:1.7">
+          需要的文件：<code>mlc-chat-config.json</code>、<code>tokenizer.json</code>
+          （或 <code>tokenizer.model</code>）、权重分片，以及一个 webgpu 用的 <code>.wasm</code>。<br>
+          <code>.wasm</code> 要和站点自带的运行时版本一致 —— 取自
+          <code>binary-mlc-llm-libs</code> 的 <code>web-llm-models/v0_2_87/base/</code>，
+          文件名形如 <code>Qwen2.5-3B-Instruct-q4f16_1_cs1k-webgpu.wasm</code>。
+          缺什么会在导入时提示。
+        </div>
+      </details>
     </div>
 
-    <div class="row">
+    <div class="row" style="margin-top:12px">
       <button class="primary" id="loadBtn">加载本地模型</button>
       <button class="primary" id="connectBtn" style="display:none">保存并连接</button>
       <button id="ejectBtn" style="display:none">断开</button>
+      <span class="hint" id="cacheMsg"></span>
     </div>
 
-    <details>
-      <summary>管理</summary>
-      <div class="row" style="margin-top:10px">
-        <button id="clearCache">移除当前模型</button>
-        <span class="hint" id="cacheMsg"></span>
-      </div>
-      <div class="hint" style="margin-top:8px;line-height:1.7">
-        需要的文件：<code>mlc-chat-config.json</code>、<code>tokenizer.json</code>
-        （或 <code>tokenizer.model</code>）、权重分片，以及一个 webgpu 用的 <code>.wasm</code>。<br>
-        <code>.wasm</code> 要和站点自带的运行时版本一致 —— 取自
-        <code>binary-mlc-llm-libs</code> 的 <code>web-llm-models/v0_2_87/base/</code>，
-        文件名形如 <code>Qwen2.5-3B-Instruct-q4f16_1_cs1k-webgpu.wasm</code>。
-        缺什么会在导入时提示。
-      </div>
-    </details>
   </div>
 </div>
 

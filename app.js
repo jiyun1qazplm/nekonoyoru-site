@@ -1064,13 +1064,21 @@ function renderModelList(){
       </div>`;
   }).join('');
 
-  const empty = localModels.length ? '' : `
-    <div class="model-row">
-      <div class="name">还没有本地模型</div>
-      <div class="desc">点下面的「导入模型文件夹」，选一个 MLC 模型目录</div>
-    </div>`;
+  // 本地模型入口：永远存在，点它就把下面的区域换成「导入 / 管理」
+  const localEntry = (() => {
+    const sel = selectedModel === 'local' || (selectedModel !== 'api' && !localModels.some(m => m.id === selectedModel));
+    const flag = localModels.length
+      ? '<span class="flag ok">✓ 已导入 ' + localModels.length + ' 个</span>'
+      : '<span class="flag warn">⚠ 还没有导入任何模型</span>';
+    return `
+      <div class="model-row ${sel ? 'sel' : ''}" data-model="local">
+        <div class="name">离线模型（本地导入）</div>
+        <div class="desc">自己准备 MLC 模型文件，导入后完全离线运行</div>
+        ${flag}
+      </div>`;
+  })();
 
-  list.innerHTML = apiRow + (localModels.length ? rows : empty);
+  list.innerHTML = apiRow + localEntry + rows;
 
   list.querySelectorAll('[data-model]').forEach(el => {
     el.addEventListener('click', () => {
@@ -1096,8 +1104,8 @@ function renderModelList(){
       }
       await deleteLocalModel(id);
       if (!localModels.some(m => m.id === selectedModel)){
-        selectedModel = 'api';
-        LS.set('lk-model', 'api');
+        selectedModel = 'local';
+        LS.set('lk-model', 'local');
       }
       renderModelList();
       syncSheetForMode();
@@ -1115,6 +1123,7 @@ async function doImport(fileList, input){
     });
     selectedModel = meta.id;
     LS.set('lk-model', meta.id);
+    $('cacheMsg').textContent = '';
     renderModelList();
     syncSheetForMode();
     msg.innerHTML = '<span class="ok">✓ 已导入「' + esc(meta.name) + '」</span>'
@@ -1165,13 +1174,36 @@ $('importLib').addEventListener('change', async (e) => {
 /* --- 根据当前模式切换抽屉里的控件 --- */
 function syncSheetForMode(){
   const isApi = selectedModel === 'api';
+  const picked = localModels.find(m => m.id === selectedModel) || null;
+
+  // 选「API 连接」只显示 API 表单；选本地（入口或某个模型）只显示导入/管理
   $('apiBox').style.display     = isApi ? '' : 'none';
   $('localBox').style.display   = isApi ? 'none' : '';
   $('envBox').style.display     = isApi ? 'none' : '';
-  $('loadBtn').style.display    = isApi ? 'none' : '';
   $('connectBtn').style.display = isApi ? '' : 'none';
+  $('loadBtn').style.display    = (!isApi && picked) ? '' : 'none';
   $('ejectBtn').style.display   =
-    (!isApi && engine) ? '' : (isApi && apiReady) ? '' : 'none';
+    (!isApi && engine && picked) ? '' : (isApi && apiReady) ? '' : 'none';
+
+  // 选中某个已导入的模型时，展示它的信息与编辑按钮
+  const info = $('localInfo');
+  if (info){
+    if (picked){
+      info.style.display = '';
+      info.innerHTML = [
+        '<div style="font-weight:500;margin-bottom:4px">' + esc(picked.name) + '</div>',
+        '<div class="hint">' + fmtSize(picked.totalSize) + ' · ' + picked.fileCount + ' 个文件 · '
+          + (picked.hasLib ? '推理库 ' + esc(picked.libName) : '<span class="err">缺少 .wasm 推理库</span>') + '</div>',
+      ].join('');
+      $('renameModelBtn').style.display = '';
+      $('removeModelBtn').style.display = '';
+    } else {
+      info.style.display = localModels.length ? 'none' : '';
+      info.innerHTML = '<div class="hint">还没有导入任何模型。点下面的「导入模型文件夹」开始。</div>';
+      $('renameModelBtn').style.display = 'none';
+      $('removeModelBtn').style.display = 'none';
+    }
+  }
 }
 
 /* --- API 表单 --- */
@@ -1551,8 +1583,8 @@ $('ejectBtn').addEventListener('click', () => {
   syncSheetForMode();
 });
 
-/* --- 移除已导入的模型 --- */
-$('clearCache').addEventListener('click', async () => {
+/* --- 移除 / 重命名已导入的模型 --- */
+$('removeModelBtn').addEventListener('click', async () => {
   const msg = $('cacheMsg');
   const meta = localModels.find(m => m.id === selectedModel);
   try{
@@ -1562,12 +1594,28 @@ $('clearCache').addEventListener('click', async () => {
     setReady(false);
     setPill(null, '未加载');
     await deleteLocalModel(meta.id);
-    selectedModel = 'api';
-    LS.set('lk-model', 'api');
+    selectedModel = 'local';
+    LS.set('lk-model', 'local');
     renderModelList();
     syncSheetForMode();
     msg.textContent = '已移除';
   }catch(e){ msg.textContent = '失败：' + e.message; }
+});
+
+$('renameModelBtn').addEventListener('click', async () => {
+  const meta = localModels.find(m => m.id === selectedModel);
+  if (!meta) return;
+  const name = prompt('给这个模型起个名字', meta.name);
+  if (name === null) return;
+  const trimmed = name.trim();
+  if (!trimmed) return;
+  try{
+    meta.name = trimmed;
+    await idbOp('models', 'readwrite', s => { s.put(meta); return null; });
+    await loadLocalModels();
+    renderModelList();
+    syncSheetForMode();
+  }catch(e){ $('cacheMsg').textContent = '重命名失败：' + e.message; }
 });
 
 /* ============================================================
@@ -2341,9 +2389,10 @@ if ('serviceWorker' in navigator){
   fillApiForm();
   // 恢复本地已导入的模型清单；上次选中的模型若已被删掉，退回 API 模式
   await loadLocalModels().catch(() => {});
-  if (selectedModel !== 'api' && !localModels.some(m => m.id === selectedModel)){
-    selectedModel = 'api';
-    LS.set('lk-model', 'api');
+  // 选中的模型被删掉了就退回「离线模型」入口，别把人甩回 API 表单
+  if (selectedModel !== 'api' && selectedModel !== 'local' && !localModels.some(m => m.id === selectedModel)){
+    selectedModel = 'local';
+    LS.set('lk-model', 'local');
   }
   renderModelList();
   syncSheetForMode();
