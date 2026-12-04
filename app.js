@@ -815,30 +815,179 @@ const PROVIDERS = {
   },
 };
 
-const MODELS = [
-  {
-    id: 'api',
-    name: 'API 连接（推荐）',
-    desc: '用你自己的 key 直连服务商 · 不占流量 · 学习机也能用',
-    tier: 'api',
-    api: true,
-  },
-  { id: 'Qwen2.5-0.5B-Instruct-q4f16_1-MLC', name: 'Qwen2.5 0.5B（本地）', desc: '约 0.3 GB · 需要 WebGPU，学习机大概率不行', tier: 'low' },
-  { id: 'Qwen2.5-1.5B-Instruct-q4f16_1-MLC', name: 'Qwen2.5 1.5B（本地）', desc: '约 1.0 GB · 中文更好，仍需 WebGPU', tier: 'low' },
-  { id: 'Qwen2.5-3B-Instruct-q4f16_1-MLC', name: 'Qwen2.5 3B（本地）', desc: '约 1.9 GB', tier: 'mid' },
-  { id: 'Qwen2.5-7B-Instruct-q4f16_1-MLC', name: 'Qwen2.5 7B（本地）', desc: '约 4.4 GB · 手机基本吃不下', tier: 'high' },
-  { id: 'Llama-3.2-1B-Instruct-q4f16_1-MLC', name: 'Llama 3.2 1B（本地）', desc: '约 0.7 GB · 英文强', tier: 'low' },
-  { id: 'Llama-3.2-3B-Instruct-q4f16_1-MLC', name: 'Llama 3.2 3B（本地）', desc: '约 1.9 GB', tier: 'mid' },
-  { id: 'Phi-3.5-mini-instruct-q4f16_1-MLC', name: 'Phi-3.5 mini（本地）', desc: '约 2.2 GB', tier: 'mid' },
-  { id: 'gemma-2-2b-it-q4f16_1-MLC', name: 'Gemma 2 2B（本地）', desc: '约 1.4 GB', tier: 'mid' },
-  { id: 'gemma3-1b-it-q4f16_1-MLC', name: 'Gemma 3 1B（本地）', desc: '约 0.7 GB', tier: 'low' },
-  {
-    id: 'gemma-4-E2B-it-q4f32_1-MLC', name: 'Gemma 4 E2B（本地）',
-    desc: '2.83 GB · 需 192MB 缓冲，手机基本不可能',
-    tier: 'high',
-    req: { buf: 201326592, vram: 3862.72, f16: false },
-  },
-];
+/* ------------------------------------------------------------
+   本地模型：只支持「离线导入」，不提供任何在线下载
+   用户用手选文件夹的方式把 MLC 模型文件（含 .wasm 推理库）
+   导入本机 IndexedDB，推理时直接从 IndexedDB 读 Blob。
+   ------------------------------------------------------------ */
+const LOCAL_DB = 'yoru-local-models';
+const LOCAL_DB_VER = 1;
+const LOCAL_MODEL_ORIGIN = 'https://local-model.invalid/';
+/* WebLLM 内部用这三个 Cache Storage 作用域取文件；
+   我们在导入时就把文件写进去，运行时直接命中缓存 —— 一个请求都不发。 */
+const CACHE_SCOPE = {
+  model:  'webllm/model',
+  config: 'webllm/config',
+  wasm:   'webllm/wasm',
+};
+
+let localModels = [];   // [{ id, name, totalSize, fileCount, hasLib, libName, addedAt, paths }]
+/* 本次会话导入的文件引用（只是引用，不复制内容）。
+   拦截发往虚拟域名的请求：缓存没命中时用它兜底，保证一个请求都不出网。 */
+let localBlobs = new Map();
+
+function modelBaseUrl(id){
+  // WebLLM 会把 model 规范化成 <url>/resolve/main/，这里保持一致
+  return LOCAL_MODEL_ORIGIN + encodeURIComponent(id) + '/resolve/main/';
+}
+
+const rawFetch = window.fetch.bind(window);
+window.fetch = function(input, init){
+  const url = typeof input === 'string' ? input : (input && input.url) || '';
+  if (url.startsWith(LOCAL_MODEL_ORIGIN)){
+    const blob = localBlobs.get(url);
+    if (blob){
+      return Promise.resolve(new Response(blob, {
+        status: 200,
+        headers: { 'Content-Type': mediaType(url), 'Content-Length': String(blob.size) },
+      }));
+    }
+  }
+  return rawFetch(input, init);
+};
+
+function cacheScopeOf(path){
+  const name = path.split('/').pop().toLowerCase();
+  if (name === 'mlc-chat-config.json' || /\.weights\.manifest$/.test(name)) return CACHE_SCOPE.config;
+  if (/\.wasm$/.test(name)) return CACHE_SCOPE.wasm;
+  return CACHE_SCOPE.model;
+}
+
+let localDbPromise = null;
+function openLocalDB(){
+  if (localDbPromise) return localDbPromise;
+  localDbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open(LOCAL_DB, LOCAL_DB_VER);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('models')) db.createObjectStore('models', { keyPath: 'id' });
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  return localDbPromise;
+}
+
+function idbOp(store, mode, fn){
+  return openLocalDB().then(db => new Promise((resolve, reject) => {
+    const tx = db.transaction(store, mode);
+    let out;
+    try{ out = fn(tx.objectStore(store)); }catch(e){ reject(e); return; }
+    tx.oncomplete = () => resolve(out && out.result !== undefined ? out.result : out);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('写入被中止'));
+  }));
+}
+
+async function loadLocalModels(){
+  const all = await idbOp('models', 'readonly', s => s.getAll());
+  localModels = (Array.isArray(all) ? all : []).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+  return localModels;
+}
+
+async function deleteLocalModel(id){
+  const meta = localModels.find(m => m.id === id);
+  const paths = (meta && meta.paths) || [];
+  const opened = {};
+  for (const p of paths){
+    const scope = cacheScopeOf(p);
+    opened[scope] = opened[scope] || await caches.open(scope);
+    await opened[scope].delete(modelBaseUrl(id) + p);
+  }
+  await idbOp('models', 'readwrite', s => s.delete(id));
+  await loadLocalModels();
+}
+
+/* 把用户选中的文件写进 Cache Storage（离线可用，不联网、不重复占空间） */
+async function importLocalModel(fileList, onProgress){
+  const list = Array.from(fileList || []);
+  if (!list.length) throw new Error('没有选中任何文件');
+
+  const withRel = list.filter(f => f.webkitRelativePath);
+  const base = withRel.length ? withRel[0].webkitRelativePath.split('/')[0] : '';
+  const entries = list.map(f => {
+    let p = f.webkitRelativePath || f.name;
+    if (base && p.startsWith(base + '/')) p = p.slice(base.length + 1);
+    return { path: p.replace(/^\/+/, ''), blob: f, name: f.name };
+  });
+
+  if (!entries.some(e => e.path === 'mlc-chat-config.json')){
+    throw new Error('文件夹里找不到 mlc-chat-config.json，不像 MLC 模型目录');
+  }
+
+  const libEntry = entries.find(e => /\.wasm$/i.test(e.path));
+  // 有目录名就用目录名；直接多选文件时给个可读的名字
+  const rawName = base || ('本地模型-' + new Date().toISOString().slice(5, 16).replace(/[T:]/g, ''));
+  const id = (rawName.replace(/[^\w.\-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80)) || 'local-model';
+  const name = rawName;
+
+  if (localModels.some(m => m.id === id)) await deleteLocalModel(id);
+
+  const opened = {};
+  const paths = [];
+  let total = 0;
+  for (let i = 0; i < entries.length; i++){
+    const e = entries[i];
+    const scope = cacheScopeOf(e.path);
+    opened[scope] = opened[scope] || await caches.open(scope);
+    const url = modelBaseUrl(id) + e.path;
+    localBlobs.set(url, e.blob);
+    try{
+      await opened[scope].put(new Request(url), new Response(e.blob, {
+        status: 200,
+        headers: { 'Content-Type': mediaType(e.path), 'Content-Length': String(e.blob.size) },
+      }));
+    }catch(err){
+      if (/quota|quotaexceeded/i.test(String(err && err.name) + String(err && err.message))){
+        throw new Error('本机存储空间不够了（已写入 ' + fmtSize(total) + '）。先删掉别的模型再试。');
+      }
+      throw err;
+    }
+    paths.push(e.path);
+    total += e.blob.size;
+    if (onProgress) onProgress(i + 1, entries.length, e.name);
+  }
+
+  const meta = {
+    id,
+    name,
+    totalSize: total,
+    fileCount: paths.length,
+    hasLib: !!libEntry,
+    libName: libEntry ? libEntry.path.split('/').pop() : '',
+    addedAt: Date.now(),
+    paths,
+  };
+  await idbOp('models', 'readwrite', s => { s.put(meta); return null; });
+  await loadLocalModels();
+  return meta;
+}
+
+/* 确认模型文件真的在缓存里，缺什么直接说清楚 */
+async function verifyLocalModel(id){
+  const meta = localModels.find(m => m.id === id);
+  if (!meta) throw new Error('还没导入这个模型');
+  if (!meta.hasLib) throw new Error('缺少 .wasm 推理库');
+  const missing = [];
+  for (const p of (meta.paths || [])){
+    const scope = cacheScopeOf(p);
+    const c = await caches.open(scope);
+    const hit = await c.match(new Request(modelBaseUrl(id) + p));
+    if (!hit) missing.push(p);
+  }
+  if (missing.length) throw new Error('本地缓存里缺文件：' + missing.slice(0, 3).join('、') + '（重新导入一次）');
+  return meta;
+}
 
 let selectedModel = LS.get('lk-model', 'api');
 let gpuLimits = null;
@@ -881,35 +1030,47 @@ async function probeEnv(){
 }
 
 /* --- 渲染模型列表 --- */
+function fmtSize(bytes){
+  if (!bytes) return '0 MB';
+  if (bytes < 1048576) return (bytes / 1024).toFixed(0) + ' KB';
+  return (bytes / 1048576).toFixed(bytes > 104857600 ? 0 : 1) + ' MB';
+}
+
 function renderModelList(){
   const list = $('modelList');
-  list.innerHTML = MODELS.map(m => {
-    const sel = m.id === selectedModel;
-    let flag = '';
-    if (m.api){
-      flag = apiCfg.key
-        ? '<span class="flag ok">✓ 已配置 · ' + esc(PROVIDERS[apiCfg.provider]?.label || apiCfg.provider) + ' / ' + esc(apiCfg.model) + '</span>'
-        : '<span class="flag warn">⚠ 还没填 key —— 点下面「配置 API」</span>';
-    }
-    if (m.req && gpuLimits){
-      const okBuf = gpuLimits.buf >= m.req.buf;
-      const okF16 = !m.req.f16 || gpuLimits.f16;
-      if (!okBuf){
-        flag = '<span class="flag err">✗ 需要 ' + (m.req.buf / 1048576) + ' MB 缓冲，本机只有 '
-             + (gpuLimits.buf / 1048576).toFixed(0) + ' MB — 大概率加载失败</span>';
-      } else if (!okF16){
-        flag = '<span class="flag err">✗ 本机不支持 shader-f16</span>';
-      } else {
-        flag = '<span class="flag ok">✓ 这台机器够</span>';
-      }
-    }
+  const apiRow = (() => {
+    const sel = selectedModel === 'api';
+    const flag = apiCfg.key
+      ? '<span class="flag ok">✓ 已配置 · ' + esc(PROVIDERS[apiCfg.provider]?.label || apiCfg.provider) + ' / ' + esc(apiCfg.model) + '</span>'
+      : '<span class="flag warn">⚠ 还没填 key —— 点下面「配置 API」</span>';
     return `
-      <div class="model-row ${sel ? 'sel' : ''}" data-model="${m.id}">
-        <div class="name">${esc(m.name)}</div>
-        <div class="desc">${esc(m.desc)}</div>
+      <div class="model-row ${sel ? 'sel' : ''}" data-model="api">
+        <div class="name">API 连接（推荐）</div>
+        <div class="desc">用你自己的 key 直连服务商 · 不占流量</div>
+        ${flag}
+      </div>`;
+  })();
+
+  const rows = localModels.map(m => {
+    const sel = m.id === selectedModel;
+    const flag = m.hasLib
+      ? '<span class="flag ok">✓ 已导入 · ' + fmtSize(m.totalSize) + ' · ' + m.fileCount + ' 个文件</span>'
+      : '<span class="flag warn">⚠ 缺 .wasm 推理库，加载不了</span>';
+    return `
+      <div class="model-row ${sel ? 'sel' : ''}" data-model="${esc(m.id)}">
+        <div class="name">${esc(m.name)}<button class="del-model" data-del="${esc(m.id)}" title="移除">×</button></div>
+        <div class="desc">本地导入 · 不进网络</div>
         ${flag}
       </div>`;
   }).join('');
+
+  const empty = localModels.length ? '' : `
+    <div class="model-row">
+      <div class="name">还没有本地模型</div>
+      <div class="desc">点下面的「导入模型文件夹」，选一个 MLC 模型目录</div>
+    </div>`;
+
+  list.innerHTML = apiRow + (localModels.length ? rows : empty);
 
   list.querySelectorAll('[data-model]').forEach(el => {
     el.addEventListener('click', () => {
@@ -917,9 +1078,89 @@ function renderModelList(){
       LS.set('lk-model', selectedModel);
       renderModelList();
       syncSheetForMode();
+      if (selectedModel !== 'api') probeEnv();
+    });
+  });
+
+  list.querySelectorAll('[data-del]').forEach(el => {
+    el.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      const id = el.dataset.del;
+      const meta = localModels.find(m => m.id === id);
+      if (!meta) return;
+      if (!confirm('移除「' + meta.name + '」？文件会从本机存储删掉。')) return;
+      if (selectedModel === id){
+        engine = null;
+        setReady(false);
+        setPill(null, '未连接');
+      }
+      await deleteLocalModel(id);
+      if (!localModels.some(m => m.id === selectedModel)){
+        selectedModel = 'api';
+        LS.set('lk-model', 'api');
+      }
+      renderModelList();
+      syncSheetForMode();
     });
   });
 }
+
+/* --- 导入：选文件夹 / 补 .wasm --- */
+async function doImport(fileList, input){
+  const msg = $('importMsg');
+  try{
+    msg.innerHTML = '<span class="hint">正在导入…</span>';
+    const meta = await importLocalModel(fileList, (i, n, name) => {
+      msg.innerHTML = '<span class="hint">' + i + ' / ' + n + ' · ' + esc(name) + '</span>';
+    });
+    selectedModel = meta.id;
+    LS.set('lk-model', meta.id);
+    renderModelList();
+    syncSheetForMode();
+    msg.innerHTML = '<span class="ok">✓ 已导入「' + esc(meta.name) + '」</span>'
+      + (meta.hasLib ? '' : '<br><span class="err">还没带 .wasm 推理库</span><span class="hint"> —— 用下面那个按钮补上</span>');
+    probeEnv();
+  }catch(e){
+    msg.innerHTML = '<span class="err">导入失败：' + esc(String(e?.message || e)) + '</span>';
+  }finally{
+    if (input) input.value = '';
+  }
+}
+
+$('importFolderBtn').addEventListener('click', () => $('importFolder').click());
+$('importFolder').addEventListener('change', (e) => doImport(e.target.files, e.target));
+
+$('importLibBtn').addEventListener('click', () => $('importLib').click());
+$('importLib').addEventListener('change', async (e) => {
+  const f = e.target.files && e.target.files[0];
+  const msg = $('importMsg');
+  try{
+    if (!f) return;
+    if (!/\.wasm$/i.test(f.name)) throw new Error('请选 .wasm 文件');
+    const target = localModels.find(m => m.id === selectedModel) || localModels[0];
+    if (!target) throw new Error('先导入模型文件夹，再补 .wasm');
+    const scope = await caches.open(CACHE_SCOPE.wasm);
+    const libUrl = modelBaseUrl(target.id) + f.name;
+    localBlobs.set(libUrl, f);
+    await scope.put(new Request(libUrl), new Response(f, {
+      status: 200,
+      headers: { 'Content-Type': 'application/wasm', 'Content-Length': String(f.size) },
+    }));
+    target.hasLib = true;
+    target.libName = f.name;
+    if (!(target.paths || []).includes(f.name)) target.paths = (target.paths || []).concat(f.name);
+    target.totalSize = (target.totalSize || 0) + f.size;
+    target.fileCount = (target.fileCount || 0) + 1;
+    await idbOp('models', 'readwrite', s => { s.put(target); return null; });
+    await loadLocalModels();
+    renderModelList();
+    msg.innerHTML = '<span class="ok">✓ 推理库已补上 · ' + esc(f.name) + '</span>';
+  }catch(err){
+    msg.innerHTML = '<span class="err">失败：' + esc(String(err?.message || err)) + '</span>';
+  }finally{
+    e.target.value = '';
+  }
+});
 
 /* --- 根据当前模式切换抽屉里的控件 --- */
 function syncSheetForMode(){
@@ -1173,97 +1414,23 @@ $('connectBtn').addEventListener('click', () => {
   closeSheet('modelSheet');
 });
 
-/* --- WebLLM 运行时（多 CDN 兜底） --- */
-/* ------------------------------------------------------------
-   本地模型的下载通道
-   - 运行时代码随站点自托管（vendor/），不依赖被墙的 CDN
-   - 模型权重走 hf-mirror.com（国内镜像，实测浏览器可直连）
-   - wasm 推理库走 GitHub 代理，失败再退回原始地址
-   ------------------------------------------------------------ */
-const MIRROR_KEY = 'lk-mirror';
-const MIRROR_MODES = {
-  auto:  { label: '自动（推荐）' },
-  cn:    { label: '国内镜像' },
-  direct:{ label: '直连（海外）' },
-};
-
-let mirrorMode = LS.get(MIRROR_KEY, 'auto');
-if (!MIRROR_MODES[mirrorMode]) mirrorMode = 'auto';
-
-const HF_ORIGIN = 'https://huggingface.co/';
-const HF_MIRROR = 'https://hf-mirror.com/';
-const RAW_PREFIX = 'https://raw.githubusercontent.com/';
-const GH_PROXY = 'https://gh-proxy.com/';
-
-function toMirrorModelUrl(url, mode){
-  if (mode === 'direct') return url;
-  return url.replace(HF_ORIGIN, HF_MIRROR);
-}
-
-function toMirrorLibUrl(url, mode){
-  if (mode === 'direct') return url;
-  // 国内镜像：raw.githubusercontent 通常不可达，走代理
-  return url.replace(RAW_PREFIX, GH_PROXY + RAW_PREFIX);
-}
-
-// 按当前通道生成 appConfig，把预置模型地址整体换掉
-function buildAppConfig(webllm){
-  const base = webllm.prebuiltAppConfig;
-  const mode = mirrorMode;
-  const list = (base.model_list || []).map(m => {
-    const id = m.model_id || (m.model || '').split('/').pop();
-    return {
-      ...m,
-      model: /^https?:\/\//.test(m.model || '')
-        ? toMirrorModelUrl(m.model, mode)
-        : toMirrorModelUrl(HF_ORIGIN + 'mlc-ai/' + id, mode),
-      model_lib: toMirrorLibUrl(m.model_lib, mode),
-    };
-  });
-  return { ...base, model_list: list };
-}
-
+/* --- WebLLM 运行时（只用站点自带的副本，不访问任何 CDN） --- */
 async function importWebLLM(){
-  // 先试速度快的 CDN，全都不行才回退到本站自托管副本（最可靠但传输慢）
-  const candidates = [
-    'https://gcore.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/lib/index.js',
-    'https://fastly.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/lib/index.js',
-    'https://unpkg.com/@mlc-ai/web-llm@0.2.89/lib/index.js',
-    './vendor/web-llm/index.js',
-    'https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/lib/index.js',
-  ];
-  let last;
-  for (const u of candidates){
-    try{
-      const where = u.startsWith('./') ? '本站' : u.split('/')[2];
-      $('loadMsg').innerHTML = '<span class="hint">取运行时：' + esc(where) + '…</span>';
-      const mod = await import(/* @vite-ignore */ u);
-      if (mod && mod.CreateMLCEngine) return mod;
-      last = new Error('模块缺少 CreateMLCEngine');
-    }catch(e){ last = e; }
-  }
-  throw new Error('WebLLM 运行时取不到：' + (last?.message || '未知'));
+  const mod = await import(/* @vite-ignore */ './vendor/web-llm/index.js');
+  if (!mod || !mod.CreateMLCEngine) throw new Error('自带的 WebLLM 运行时不可用（缺少 CreateMLCEngine）');
+  return mod;
 }
 
-/* --- 下载通道切换 --- */
-function renderMirrorUI(){
-  document.querySelectorAll('[data-mirror]').forEach(b =>
-    b.classList.toggle('active', b.dataset.mirror === mirrorMode));
-  const map = {
-    auto:   '权重走国内镜像 hf-mirror.com，wasm 走 GitHub 代理；运行时代码用本站自带的，不依赖外网 CDN。',
-    cn:     '强制走国内镜像：权重 hf-mirror.com，wasm 走 GitHub 代理。',
-    direct: '直连原始地址：HuggingFace + GitHub。在海外或已开代理时用这个。',
-  };
-  $('mirrorHint').textContent = map[mirrorMode] || '';
+/* ------------------------------------------------------------
+   WebLLM 取文件时会先查 Cache Storage，命中就不再发请求。
+   导入时文件已经写进它用的那几个作用域，所以推理全程离线。
+   ------------------------------------------------------------ */
+function mediaType(path){
+  if (/\.json$/i.test(path)) return 'application/json';
+  if (/\.wasm$/i.test(path)) return 'application/wasm';
+  if (/\.txt$/i.test(path)) return 'text/plain;charset=utf-8';
+  return 'application/octet-stream';
 }
-document.querySelectorAll('[data-mirror]').forEach(b => {
-  b.addEventListener('click', () => {
-    mirrorMode = b.dataset.mirror;
-    LS.set(MIRROR_KEY, mirrorMode);
-    renderMirrorUI();
-  });
-});
-renderMirrorUI();
 
 /* --- 引擎状态 --- */
 let engine = null;
@@ -1302,23 +1469,43 @@ loadBtn.addEventListener('click', async () => {
     return;
   }
 
+  const meta = localModels.find(m => m.id === selectedModel);
+  if (!meta){
+    loadMsg.innerHTML = '<span class="err">先导入一个本地模型：上面点「导入模型文件夹」。</span>';
+    return;
+  }
+  if (!meta.hasLib){
+    loadMsg.innerHTML = '<span class="err">这个模型缺少 .wasm 推理库。</span><br>'
+      + '<span class="hint">导入时请把对应的 webgpu .wasm 一起放进文件夹，' 
+      + '或者用下面的「补一个 .wasm 推理库」单独导入。</span>';
+    return;
+  }
+
   loading = true;
   loadBtn.disabled = true;
   setPill('load', '加载中…');
   barFill.style.width = '0%';
 
   try{
+    loadMsg.innerHTML = '<span class="hint">检查本地文件 <b>' + esc(meta.name) + '</b>…</span>';
+    await verifyLocalModel(meta.id);
     const webllm = await importWebLLM();
-    loadMsg.innerHTML = '<span class="hint">准备加载 <b>' + esc(selectedModel) + '</b>…</span>';
 
-    const appConfig = buildAppConfig(webllm);
-    const cfgItem = appConfig.model_list.find(m => m.model_id === selectedModel);
-    if (cfgItem){
-      $('loadMsg').innerHTML = '<span class="hint">通道：' + esc(MIRROR_MODES[mirrorMode].label)
-        + ' · 权重来源 <code>' + esc(new URL(cfgItem.model).host) + '</code></span>';
-    }
+    const base = modelBaseUrl(meta.id);
+    const appConfig = {
+      model_list: [{
+        model_id: meta.id,
+        model: base,
+        model_lib: base + meta.libName,
+        vram_required_MB: meta.vramMB || 2048,
+        low_resource_required: false,
+        overrides: {},
+      }],
+    };
 
-    engine = await webllm.CreateMLCEngine(selectedModel, {
+    loadMsg.innerHTML = '<span class="hint">本地文件就绪 · 来源 <code>本机存储</code>（不走网络）</span>';
+
+    engine = await webllm.CreateMLCEngine(meta.id, {
       appConfig,
       initProgressCallback: (r) => {
         const pct = Math.round((r.progress || 0) * 100);
@@ -1329,23 +1516,23 @@ loadBtn.addEventListener('click', async () => {
     });
 
     barFill.style.width = '100%';
-    setPill('on', (MODELS.find(m => m.id === selectedModel)?.name || '已加载'));
-    loadMsg.innerHTML = '<span class="ok">✓ 已加载</span> <span class="hint">现在完全离线可用了。</span>';
+    setPill('on', meta.name);
+    loadMsg.innerHTML = '<span class="ok">✓ 已加载</span> <span class="hint">完全离线，对话不出本机。</span>';
     setReady(true);
-    addMsg('sys', '本地模型起来了。');
+    addMsg('sys', '本地模型「' + meta.name + '」起来了。');
     closeSheet('modelSheet');
   }catch(e){
     console.error(e);
     setPill(null, '未加载');
     barFill.style.width = '0%';
     const msg = String(e?.message || e);
-    let hint = '可以换个小一点的模型再试。';
+    let hint = '检查一下导入的文件夹是不是完整的 MLC 模型目录。';
     if (/buffer|StorageBuffer|binding size|limit/i.test(msg)){
       hint = '缓冲区上限不足。这台设备给不出来，换个更小的模型，或者直接用 API 连接。';
     } else if (/memory|OOM|alloc|out of/i.test(msg)){
       hint = '显存不够。';
-    } else if (/fetch|network|Failed to load|CORS|AbortError|integrity/i.test(msg)){
-      hint = '权重下载失败。换个下载通道再试：模型抽屉里的「下载通道 / 不勾选直连」。';
+    } else if (/缺少文件|Cannot fetch|not found|Failed to load/i.test(msg)){
+      hint = '导入的文件不全，重新导入时请包含 mlc-chat-config.json、tokenizer、权重和 .wasm。';
     }
     loadMsg.innerHTML = '<span class="err">加载失败：' + esc(msg) + '</span><br><span class="hint">' + hint + '</span>';
   }finally{
@@ -1364,16 +1551,22 @@ $('ejectBtn').addEventListener('click', () => {
   syncSheetForMode();
 });
 
+/* --- 移除已导入的模型 --- */
 $('clearCache').addEventListener('click', async () => {
   const msg = $('cacheMsg');
+  const meta = localModels.find(m => m.id === selectedModel);
   try{
-    const keys = await caches.keys();
-    const hit = keys.filter(k => /mlc|webllm|huggingface/i.test(k));
-    for (const k of hit) await caches.delete(k);
-    msg.textContent = '清掉 ' + hit.length + ' 个缓存';
+    if (!meta){ msg.textContent = '当前没选中已导入的模型'; return; }
+    if (!confirm('确定移除「' + meta.name + '」？文件会从本机存储里删掉。')) return;
     engine = null;
     setReady(false);
     setPill(null, '未加载');
+    await deleteLocalModel(meta.id);
+    selectedModel = 'api';
+    LS.set('lk-model', 'api');
+    renderModelList();
+    syncSheetForMode();
+    msg.textContent = '已移除';
   }catch(e){ msg.textContent = '失败：' + e.message; }
 });
 
@@ -2146,6 +2339,12 @@ if ('serviceWorker' in navigator){
 
   const ok = await probeEnv().catch(() => false);
   fillApiForm();
+  // 恢复本地已导入的模型清单；上次选中的模型若已被删掉，退回 API 模式
+  await loadLocalModels().catch(() => {});
+  if (selectedModel !== 'api' && !localModels.some(m => m.id === selectedModel)){
+    selectedModel = 'api';
+    LS.set('lk-model', 'api');
+  }
   renderModelList();
   syncSheetForMode();
 

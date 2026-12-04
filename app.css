@@ -230,6 +230,14 @@ input[type=checkbox]{accent-color:var(--accent);width:15px;height:15px}
 .model-row .name{font-size:13px;font-weight:500;margin-bottom:3px}
 .model-row .desc{font-size:11px;color:var(--dim);line-height:1.55}
 .model-row .flag{font-size:10.5px;margin-top:5px;display:block}
+/* 已导入模型的移除按钮：靠右，不抢点击焦点 */
+.model-row .name{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.del-model{
+  flex:none;padding:0;width:20px;height:20px;line-height:18px;font-size:14px;
+  border-radius:6px;background:transparent;border:1px solid var(--line);
+  color:var(--dim);cursor:pointer;
+}
+.del-model:hover{color:#ff8d8d;border-color:#7a3b3b;background:#2a1719}
 
 /* 底部浮动聊天气泡 */
 .fab{
